@@ -112,8 +112,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func endpoint(addr: [UInt8], port: Int) -> Network.NWEndpoint {
-        let ip = Network.NWEndpoint.IPv4Address((addr[0], addr[1], addr[2], addr[3]))
-        return .hostPort(host: ip, port: Network.NWEndpoint.Port(rawValue: UInt16(port))!)
+        let ip = Network.NWIPv4Address((addr[0], addr[1], addr[2], addr[3]))
+        return .hostPort(host: .ipv4(ip), port: Network.NWEndpoint.Port(rawValue: UInt16(port))!)
     }
 
     // MARK: - UDP relay

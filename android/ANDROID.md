@@ -12,7 +12,11 @@ Growtopia (Android) ──traffic──> ZephyrProxy VPN (TUN) ──forwarded�
                                       └─ TCP relay   (HTTPS login flows, simplified)
 ```
 
-## Status: first version (scaffold)
+## Status: first version (builds)
+
+`assembleDebug` builds successfully (verified with JDK 17 + SDK 35) and
+produces `app/build/outputs/apk/debug/app-debug.apk`. Not yet run on a
+physical device/emulator — the VPN runtime path still needs a device test.
 
 Implemented:
 
@@ -40,19 +44,18 @@ Not yet:
 
 ## Build
 
-This project was scaffolded without an Android SDK on the dev machine, so
-it has not been compiled yet. Open the `android/` folder in Android Studio
-(it will create the Gradle wrapper and download the SDK on first sync), or
-from a machine with the SDK + Gradle installed:
+Requirements: **JDK 17** (Gradle 8.11 / AGP 8.7 do not run on JDK 25 — point
+`JAVA_HOME` at a JDK 17), Android SDK 35 (min Android 8.0 / API 26). The
+Gradle wrapper is committed, so no local Gradle installation is needed.
 
 ```bash
 cd android
-gradle wrapper            # if the wrapper is missing
+# point at your SDK: sdk.dir in local.properties, or ANDROID_HOME env var
 ./gradlew assembleDebug   # Windows: gradlew.bat assembleDebug
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Requirements: JDK 17, Android SDK 34 (min Android 8.0 / API 26).
+You can also open the `android/` folder in Android Studio.
 
 ## Run
 

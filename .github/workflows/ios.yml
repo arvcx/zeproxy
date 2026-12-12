@@ -38,7 +38,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
-      - name: Package unsigned .ipa
+      - name: Package unsigned .ipa (full, with packet tunnel)
         working-directory: ios
         run: |
           rm -rf Payload ZephyrProxy.ipa
@@ -47,8 +47,31 @@ jobs:
           zip -qr ZephyrProxy.ipa Payload
           ls -lh ZephyrProxy.ipa
 
+      - name: Package app-only .ipa (no packet tunnel extension)
+        working-directory: ios
+        run: |
+          # Free Apple-ID sideloading (SideStore/AltStore) cannot sign the
+          # packet-tunnel extension, which makes the full IPA fail to
+          # install with "unable to install". This variant strips the
+          # extension so the app shell installs; Start VPN will fail
+          # gracefully without it. The tunnel needs a paid developer
+          # account + the full IPA (see ios/IOS.md).
+          rm -rf PayloadAppOnly ZephyrProxy-app-only.ipa
+          mkdir -p PayloadAppOnly/Payload
+          cp -R build/Build/Products/Release-iphoneos/ZephyrProxyApp.app PayloadAppOnly/Payload/
+          rm -rf PayloadAppOnly/Payload/ZephyrProxyApp.app/PlugIns
+          (cd PayloadAppOnly && zip -qr ../ZephyrProxy-app-only.ipa Payload)
+          ls -lh ZephyrProxy-app-only.ipa
+          unzip -l ZephyrProxy-app-only.ipa
+
       - uses: actions/upload-artifact@v4
         with:
           name: ZephyrProxy-unsigned.ipa
           path: ios/ZephyrProxy.ipa
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZephyrProxy-app-only.ipa
+          path: ios/ZephyrProxy-app-only.ipa
           if-no-files-found: error

@@ -65,6 +65,23 @@ To sideload: download the artifact from the Actions run and install it
 with SideStore or AltStore (re-signs with your Apple ID). Remember the
 entitlement limitation above.
 
+Two artifacts are produced:
+
+- `ZephyrProxy-unsigned.ipa` — full build with the packet tunnel
+  extension. For a paid developer signing identity only; with a free
+  Apple ID, SideStore/AltStore typically fails with a generic
+  "unable to install" because the packet-tunnel entitlement cannot be
+  granted.
+- `ZephyrProxy-app-only.ipa` — same app with the tunnel extension
+  stripped out. This one installs under free sideloading; the app shell
+  runs, but **Start VPN will fail** (there is no tunnel provider to
+  start). Use it to verify the app itself, not the interception.
+
+If sideloading still fails, delete any previous ZephyrProxy install
+first (same bundle ID signed by a different team counts as a conflict),
+and check SideStore's own error text — it is more specific than the
+generic install dialog.
+
 Local build on a Mac:
 
 ```bash

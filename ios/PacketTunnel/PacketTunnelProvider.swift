@@ -111,9 +111,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func endpoint(addr: [UInt8], port: Int) -> NWEndpoint {
-        let ip = NWEndpoint.IPv4Address((addr[0], addr[1], addr[2], addr[3]))
-        return .hostPort(host: ip, port: NWEndpoint.Port(rawValue: UInt16(port))!)
+    private func endpoint(addr: [UInt8], port: Int) -> Network.NWEndpoint {
+        let ip = Network.NWEndpoint.IPv4Address((addr[0], addr[1], addr[2], addr[3]))
+        return .hostPort(host: ip, port: Network.NWEndpoint.Port(rawValue: UInt16(port))!)
     }
 
     // MARK: - UDP relay
@@ -127,7 +127,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let conn = NWConnection(to: endpoint(addr: p.dst, port: dstPort), using: .udp)
             udpFlows[key] = conn
             log.info("UDP flow \(key) opened")
-            conn.stateUpdateHandler = { [weak self] state in
+            conn.stateUpdateHandler = { [weak self] (state: Network.NWConnection.State) in
                 if case .failed(let err) = state {
                     self?.log.error("UDP flow \(key) failed: \(err.localizedDescription)")
                     self?.queue.async { self?.udpFlows[key]?.cancel(); self?.udpFlows[key] = nil }
@@ -186,7 +186,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         let conn = NWConnection(to: endpoint(addr: p.dst, port: serverPort), using: .tcp)
         flow.connection = conn
-        conn.stateUpdateHandler = { [weak self] state in
+        conn.stateUpdateHandler = { [weak self] (state: Network.NWConnection.State) in
             guard let self else { return }
             switch state {
             case .ready:

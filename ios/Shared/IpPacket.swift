@@ -104,7 +104,7 @@ enum IpPacket {
         if let payload {
             out.replaceSubrange((o + 20)..<(o + 20 + payloadLen), with: payload)
         }
-        putU16(&out, o + 16, tcpChecksum(&out, src: src, dst: dst))
+        putU16(&out, o + 16, tcpChecksum(out, src: src, dst: dst))
         return Data(out)
     }
 

@@ -73,6 +73,13 @@ Created automatically on first run. The settings you will change most:
 
 Anything else typed in the console is forwarded to the proxy exactly like an in-game command (e.g. `warp WORLD`, `spin csn`).
 
+## Android
+
+An Android version (VPN-based traffic interception, no root) lives in
+[`android/`](android/) — see [ANDROID.md](android/ANDROID.md). It is an
+early scaffold: packet capture/relay and logging work, HTTPS interception
+and the in-game commands are not ported yet.
+
 ## Test
 
 ```bash

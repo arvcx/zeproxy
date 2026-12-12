@@ -29,6 +29,13 @@ crime_log.txt
 /strings.txt
 /KOMUTLAR.md
 
+# Android build output and local SDK path
+/android/.gradle/
+/android/app/build/
+/android/build/
+/android/local.properties
+/android/.idea/
+
 # Release zips
 /dist/
 surgery_stats.json

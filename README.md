@@ -13,7 +13,7 @@ Growtopia.exe ──ENet───> ZephyrProxy :17091  ──ENet───> real
 - SOCKS5 upstream for HTTPS login, ENet UDP, and telemetry (`socks5h`, DNS handled by the proxy)
 - Optional ltoken login — no password typing, the token is never logged
 - Terminal console (TUI): live status, log tail, and a command line with tab completion
-- In-game commands: `/warp`, `/tp`, `/spin`, `/vendfind`, `/scan`, `/collect`, `/autosurg`, `/crime`, `/socks`, and many more — type `/proxyhelp` in game for the full list
+- In-game commands: `/warp`, `/tp`, `/spin`, `/vendfind`, `/scan`, `/collect`, `/autosurg`, `/crime`, `/socks`, and many more — type `/proxyhelp` in game, or see [COMMANDS.md](COMMANDS.md) for the full list with aliases
 
 ## Build
 

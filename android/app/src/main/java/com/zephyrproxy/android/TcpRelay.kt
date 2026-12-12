@@ -33,6 +33,10 @@ class TcpRelay(
         @Volatile var serverNext: Long = 0 // our ISN; advances with data we send
         @Volatile var closed = false
         val outLock = Any()
+        /** Client payload that arrived before the upstream socket was ready.
+         *  Flushed in order once [out] is set; without this the first TLS
+         *  ClientHello after start was ACKed but never forwarded. */
+        val pending = java.io.ByteArrayOutputStream()
     }
 
     private val flows = ConcurrentHashMap<String, Flow>()
@@ -67,13 +71,25 @@ class TcpRelay(
         flow.serverNext += 1
         Thread {
             try {
-                val socket = Socket(flow.serverAddr, flow.serverPort)
-                if (!protectSocket(socket)) {
-                    socket.close(); closeFlow(flow); return@Thread
+                // Protect BEFORE connect: an unprotected socket's traffic is
+                // captured by our own TUN and loops back into this relay.
+                val socket = Socket()
+                val protectedOk = protectSocket(socket)
+                android.util.Log.d("ZephyrProxy", "TCP protect=$protectedOk for $key")
+                if (!protectedOk) {
+                    // Some emulators (LDPlayer) refuse protect() yet still route
+                    // this app's own sockets underneath the VPN. Closing the flow
+                    // would stall every TCP connection, so proceed unprotected
+                    // and log it; on stock Android protect() succeeds here.
+                    PacketLog.add("TCP protect refused, continuing unprotected ($key)")
+                    android.util.Log.w("ZephyrProxy", "TCP protect refused, continuing unprotected: $key")
                 }
+                socket.connect(java.net.InetSocketAddress(flow.serverAddr, flow.serverPort), 10_000)
+                android.util.Log.d("ZephyrProxy", "TCP connected $key")
                 synchronized(flow.outLock) {
                     flow.socket = socket
                     flow.out = socket.getOutputStream()
+                    flushPendingLocked(flow)
                 }
                 PacketLog.add("TCP flow $key opened")
                 pumpServerToClient(flow, socket.getInputStream())
@@ -88,23 +104,27 @@ class TcpRelay(
         flow ?: return
         if (flow.closed) return
         if (tcp.payloadLen > 0) {
-            val out = flow.out
-            if (out != null) {
-                // Trim already-forwarded retransmissions, then forward the rest.
-                val skip = when {
-                    tcp.seq >= flow.clientNext -> 0
-                    else -> (flow.clientNext - tcp.seq).toInt()
-                }
-                if (skip < tcp.payloadLen) {
-                    try {
-                        synchronized(flow.outLock) {
+            // Trim already-forwarded retransmissions, then forward the rest
+            // (or buffer it if the upstream socket is not connected yet).
+            val skip = when {
+                tcp.seq >= flow.clientNext -> 0
+                else -> (flow.clientNext - tcp.seq).toInt()
+            }
+            if (skip < tcp.payloadLen) {
+                try {
+                    synchronized(flow.outLock) {
+                        val out = flow.out
+                        if (out == null) {
+                            flow.pending.write(packet, tcp.payloadOffset + skip, tcp.payloadLen - skip)
+                        } else {
+                            flushPendingLocked(flow)
                             out.write(packet, tcp.payloadOffset + skip, tcp.payloadLen - skip)
                             out.flush()
                         }
-                        flow.clientNext = tcp.seq + tcp.payloadLen
-                    } catch (e: Exception) {
-                        closeFlow(flow); return
                     }
+                    flow.clientNext = tcp.seq + tcp.payloadLen
+                } catch (e: Exception) {
+                    closeFlow(flow); return
                 }
             }
             sendAck(flow)
@@ -151,6 +171,16 @@ class TcpRelay(
             )
         }
         closeFlow(flow)
+    }
+
+    /** Caller must hold [Flow.outLock]. */
+    private fun flushPendingLocked(flow: Flow) {
+        val out = flow.out ?: return
+        if (flow.pending.size() > 0) {
+            out.write(flow.pending.toByteArray())
+            flow.pending.reset()
+            out.flush()
+        }
     }
 
     private fun sendAck(flow: Flow) {

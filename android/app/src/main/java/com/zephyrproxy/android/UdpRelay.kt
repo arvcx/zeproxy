@@ -35,6 +35,8 @@ class UdpRelay(
         if (flow == null) {
             val socket = DatagramSocket()
             if (!protectSocket(socket)) {
+                PacketLog.add("UDP protect refused, dropping flow $key")
+                android.util.Log.w("ZephyrProxy", "UDP protect refused: $key")
                 socket.close()
                 return
             }

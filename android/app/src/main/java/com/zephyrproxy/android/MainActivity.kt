@@ -79,6 +79,7 @@ class MainActivity : AppCompatActivity() {
                 lastUiUpdateMs = now
                 runOnUiThread {
                     logView.text = PacketLog.snapshot()
+                    refreshStatus()
                     scroll.post { scroll.fullScroll(ViewGroup.FOCUS_DOWN) }
                 }
             }

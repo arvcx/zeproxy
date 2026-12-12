@@ -1,77 +1,77 @@
 # ZephyrProxy
 
-MITM proxy untuk Growtopia, ditulis dalam Rust. Berada di antara client game dan server asli: membaca, meneruskan, dan bisa mengubah paket ke dua arah, lengkap dengan perintah in-game tambahan.
+A Growtopia MITM proxy written in Rust. It sits between the game client and the real server: it reads, forwards, and can modify packets in both directions, with extra in-game commands on top.
 
 ```
 Growtopia.exe ──HTTPS──> ZephyrProxy :443    ──HTTPS──> www.growtopia1.com  (server_data.php)
-Growtopia.exe ──ENet───> ZephyrProxy :17091  ──ENet───> server asli / sub-server
+Growtopia.exe ──ENet───> ZephyrProxy :17091  ──ENet───> real server / sub-servers
 ```
 
-## Fitur
+## Features
 
-- Bridge HTTPS `server_data.php` + bridge ENet, termasuk redirect sub-server (`OnSendToServer`)
-- SOCKS5 upstream untuk login HTTPS, ENet UDP, dan telemetry (`socks5h`, DNS di proxy)
-- Login ltoken opsional — password tidak perlu diketik, token tidak pernah di-log
-- Console terminal (TUI): status, log langsung, dan command line dengan tab-completion
-- Perintah in-game: `/warp`, `/tp`, `/spin`, `/vendfind`, `/scan`, `/collect`, `/autosurg`, `/crime`, `/socks`, dan masih banyak lagi — ketik `/proxyhelp` di dalam game untuk daftar lengkap
+- HTTPS `server_data.php` bridge + ENet bridge, including sub-server redirects (`OnSendToServer`)
+- SOCKS5 upstream for HTTPS login, ENet UDP, and telemetry (`socks5h`, DNS handled by the proxy)
+- Optional ltoken login — no password typing, the token is never logged
+- Terminal console (TUI): live status, log tail, and a command line with tab completion
+- In-game commands: `/warp`, `/tp`, `/spin`, `/vendfind`, `/scan`, `/collect`, `/autosurg`, `/crime`, `/socks`, and many more — type `/proxyhelp` in game for the full list
 
 ## Build
 
-Butuh Rust stable:
+Needs stable Rust:
 
 ```bash
 cargo build --release
 ```
 
-Hasilnya: `target\release\zephyrproxy.exe`. File `config.toml` dan folder `certs/` (CA lokal) dibuat otomatis saat run pertama.
+Output: `target\release\zephyrproxy.exe`. `config.toml` and the `certs/` folder (local CA) are created automatically on first run.
 
-## Menjalankan
+## Running
 
-1. Sekali saja, percaya CA lokal ke Windows user saat ini (akan muncul dialog persetujuan):
+1. Once only, trust the local CA in the current Windows user store (a Windows approval dialog will be shown):
 
    ```bash
    zephyrproxy cert install
    ```
 
-2. Jalankan:
+2. Run it:
 
    ```bash
    zephyrproxy
    ```
 
-   Program minta izin administrator (UAC), menulis block hosts, lalu langsung menyalakan proxy — tidak ada tombol Start. Kalau `system.launch_game = true` di config, Growtopia terbuka otomatis. Login seperti biasa.
+   It asks for administrator permission (UAC), writes the hosts block, and starts the proxy by itself — there is no Start button. If `system.launch_game = true` in the config, Growtopia opens automatically. Log in as usual.
 
-3. Berhenti: ketik `quit` di console atau tekan Ctrl+C. Hosts file dikembalikan seperti semula.
+3. Stop it by typing `quit` in the console or pressing Ctrl+C. The hosts file is restored.
 
-Sisa-sisa hosts setelah crash bisa dibersihkan manual:
+Leftover hosts entries after a crash can be cleaned up manually:
 
 ```bash
 zephyrproxy hosts remove
-zephyrproxy cert uninstall   # cabut CA dari Windows user store
+zephyrproxy cert uninstall   # remove the CA from the Windows user store
 ```
 
-## Config (`config.toml`)
+## Configuration (`config.toml`)
 
-Dibuat otomatis saat run pertama. Yang paling sering diubah:
+Created automatically on first run. The settings you will change most:
 
-| Key | Default | Keterangan |
+| Key | Default | Description |
 |---|---|---|
-| `login.ltoken` | kosong | ltoken Growtopia. Perlakukan seperti password: jangan dibagikan |
-| `upstream.socks5` | kosong | SOCKS5 upstream, mis. `socks5h://user:pass@host:1080` |
-| `upstream.socks5_udp` | `true` | ENet UDP lewat SOCKS5 UDP relay (matikan hanya untuk proxy TCP-only) |
-| `system.launch_game` | `false` | Buka Growtopia otomatis saat proxy jalan |
-| `system.manage_hosts` | `true` | Ubah hosts file otomatis (matikan untuk urus hosts manual) |
-| `report.enabled` | `true` | Kirim telemetry (vend, spin, error) ke web panel; GrowID, token, chat tidak pernah dikirim |
+| `login.ltoken` | empty | Growtopia ltoken. Treat it like a password: never share it |
+| `upstream.socks5` | empty | Upstream SOCKS5, e.g. `socks5h://user:pass@host:1080` |
+| `upstream.socks5_udp` | `true` | Route ENet UDP through the SOCKS5 UDP relay (disable only for TCP-only proxies) |
+| `system.launch_game` | `false` | Launch Growtopia automatically when the proxy starts |
+| `system.manage_hosts` | `true` | Edit the hosts file automatically (disable to manage hosts yourself) |
+| `report.enabled` | `true` | Send telemetry (vends, spins, errors) to the web panel; GrowID, tokens and chat are never sent |
 
 ## Console
 
-| Perintah | Keterangan |
+| Command | Description |
 |---|---|
-| `help` / `help all` | Perintah console / semua perintah in-game |
-| `status` | Ringkasan koneksi, sesi, fitur |
-| `quit` | Stop proxy + restore hosts |
+| `help` / `help all` | Console commands / every in-game command |
+| `status` | Connection, session and feature summary |
+| `quit` | Stop the proxy and restore the hosts file |
 
-Perintah lain yang diketik di console diteruskan ke proxy persis seperti perintah in-game (mis. `warp WORLD`, `spin csn`).
+Anything else typed in the console is forwarded to the proxy exactly like an in-game command (e.g. `warp WORLD`, `spin csn`).
 
 ## Test
 
@@ -79,12 +79,12 @@ Perintah lain yang diketik di console diteruskan ke proxy persis seperti perinta
 cargo test
 ```
 
-## Catatan
+## Note
 
-Tool ini dapat melanggar ketentuan penggunaan Growtopia. Risiko ditanggung sendiri, termasuk risiko akun dibanned.
+This tool may violate Growtopia's terms of use. You are responsible for any consequences, including the risk of your account being banned.
 
 ## Credits
 
-Proyek ini dibuat oleh [Serhatz](https://github.com/Serhatz/gtproxy). Repo ini hanya hasil editan dan pengembangan lanjutan dari karya beliau.
+This project was originally created by [Serhatz](https://github.com/Serhatz/gtproxy). This repository is only an edited and further-developed version of their work.
 
-Lisensi: MIT — lihat `LICENSE`.
+License: MIT — see `LICENSE`.

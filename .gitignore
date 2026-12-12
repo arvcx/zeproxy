@@ -32,6 +32,10 @@ crime_log.txt
 # Android build output and local SDK path
 /android/.gradle/
 /android/.kotlin/
+
+# iOS: generated Xcode project and build output (XcodeGen spec is committed)
+/ios/build/
+/ios/ZephyrProxy.xcodeproj/
 /android/app/build/
 /android/build/
 /android/local.properties

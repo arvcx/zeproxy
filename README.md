@@ -80,6 +80,13 @@ An Android version (VPN-based traffic interception, no root) lives in
 early scaffold: packet capture/relay and logging work, HTTPS interception
 and the in-game commands are not ported yet.
 
+## iOS
+
+An iOS version (packet-tunnel interception) lives in [`ios/`](ios/) — see
+[ios/IOS.md](ios/IOS.md). GitHub Actions builds an unsigned IPA you can
+sideload; actually running the tunnel needs a paid Apple Developer account
+(Apple restricts the Network Extension entitlement to paid accounts).
+
 ## Test
 
 ```bash

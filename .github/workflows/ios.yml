@@ -1,0 +1,54 @@
+name: Build iOS (unsigned IPA)
+
+# Builds an unsigned .ipa with XcodeGen + xcodebuild on a macOS runner.
+# The artifact is meant for sideloading (SideStore/AltStore re-sign it with
+# your own Apple ID). Note: the packet-tunnel Network Extension entitlement
+# itself requires a paid Apple Developer Program account to run — see
+# ios/IOS.md.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios.yml"
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate --spec project.yml
+
+      - name: Build (unsigned, generic iOS device)
+        run: |
+          xcodebuild build \
+            -project ios/ZephyrProxy.xcodeproj \
+            -scheme ZephyrProxy \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package unsigned .ipa
+        working-directory: ios
+        run: |
+          rm -rf Payload ZephyrProxy.ipa
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/ZephyrProxyApp.app Payload/
+          zip -qr ZephyrProxy.ipa Payload
+          ls -lh ZephyrProxy.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZephyrProxy-unsigned.ipa
+          path: ios/ZephyrProxy.ipa
+          if-no-files-found: error

@@ -5,6 +5,7 @@
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
@@ -28,6 +29,8 @@ use super::world::{Special, WorldMap};
 use super::log::PacketLog;
 use super::roulette::{self, RouletteSettings};
 use super::session::{Session, strip_colors};
+use super::login;
+use super::name_ping;
 
 #[derive(Debug, PartialEq)]
 pub enum Verdict {
@@ -47,6 +50,8 @@ pub struct Interceptor {
     pub session: Session,
     pub log: PacketLog,
     pub link: LinkStatus,
+    /// Name shown on our own screen, with the ping added by `name_ping`.
+    pub name_ping: name_ping::NamePing,
     /// Real sub-server from the last `OnSendToServer`; used for the client's next connect.
     pub redirect: Option<SocketAddr>,
     pub started: Instant,
@@ -66,15 +71,32 @@ pub struct Interceptor {
     pub history: super::history::History,
     pub drop_all: super::dropall::DropAll,
     pub surgery: super::surgery::Surgery,
+    /// `/crime`: Crime In Progress blocks and the crimefight.
+    pub crime: super::crime::Crime,
+    /// `/ab`: vending without the Purchase Confirmation window.
+    pub autobuy: super::autobuy::Autobuy,
+    /// `/socks`: the SOCKS5 proxy saved to `config.toml` and its test.
+    pub socks: super::socks::Socks,
     /// `/surgstats`, loaded on first use.
     pub surg_stats: Option<super::surgstats::SurgStats>,
     pub recorder: super::recorder::Recorder,
+    pub capture: super::capture::Capture,
     pub collect: super::collect::Collect,
     pub roulette_stats: SpinStats,
     /// Tiles of the current world, `None` outside a world or if the map could not be read.
     pub world: Option<WorldMap>,
     pub teleport: Teleport,
     pub fake_drops: FakeDrops,
+    /// Pending `/mods` / `/online` / Gazette API answer, polled in `tick`.
+    pub northgems_rx: Option<mpsc::Receiver<(super::northgems::Kind, super::northgems::FetchResult)>>,
+    /// Last northgems.net status, shown in the ZephyrProxy Gazette.
+    pub northgems_status: Option<super::northgems::Status>,
+    /// Pending `/vend` search answer from gtmart.shop, polled in `tick`.
+    pub gtmart_rx: Option<mpsc::Receiver<(String, super::gtmart::Order, super::gtmart::FetchResult)>>,
+    /// Last `/vend` search, shown in the results dialog.
+    pub gtmart_last: Option<super::gtmart::Search>,
+    /// World and item to walk to after `/vend` warps us there.
+    pub gtmart_target: Option<super::gtmart::Target>,
     effects: Vec<Effect>,
 }
 
@@ -85,6 +107,7 @@ impl Interceptor {
             cfg,
             session: Session::default(),
             link: LinkStatus::default(),
+            name_ping: name_ping::NamePing::default(),
             redirect: None,
             started: Instant::now(),
             roulette: RouletteSettings::default(),
@@ -99,6 +122,7 @@ impl Interceptor {
                 surgery_next: true,
                 surgery_briefs: true,
                 surgery_food: true,
+                name_ping: true,
                 ..Features::default()
             },
             store: settings::Store::default(),
@@ -107,13 +131,22 @@ impl Interceptor {
             history: Default::default(),
             drop_all: Default::default(),
             surgery: Default::default(),
+            crime: Default::default(),
+            autobuy: Default::default(),
+            socks: Default::default(),
             surg_stats: None,
             recorder: Default::default(),
+            capture: Default::default(),
             collect: Default::default(),
             roulette_stats: SpinStats::default(),
             world: None,
             teleport: Teleport::default(),
             fake_drops: FakeDrops::default(),
+            northgems_rx: None,
+            northgems_status: None,
+            gtmart_rx: None,
+            gtmart_last: None,
+            gtmart_target: None,
             effects: Vec::new(),
         }
     }
@@ -133,12 +166,18 @@ impl Interceptor {
             self.emit(Effect::chat(&text));
         }
         chat_tools::tick(self, now);
-        teleport::tick(self);
+        name_ping::tick(self, now);
+        super::teleport::tick(self);
         super::collect::tick(self, now);
         super::dropall::tick(self, now);
         super::surgery::tick(self, now);
+        super::crime::tick(self, now);
+        super::socks::poll(self);
         super::render::tick(self);
         settings::autosave_tick(self, now);
+        super::northgems::poll(self);
+        super::gtmart::poll(self);
+        super::gtmart::tick(self);
         for plan in fast_item::take_expired(&mut self.planned_drops) {
             tracing::info!("drop {}: no dialog from the server, item not owned", plan.name);
             if !plan.quiet {
@@ -156,6 +195,7 @@ impl Interceptor {
             tracing::warn!("{} undecodable packet ({} bytes), forwarding as-is", dir.arrow(), data.len());
             return Verdict::Forward;
         };
+        self.capture.observe(dir, &msg, data, "intercepted");
         match msg {
             Message::ServerHello => {
                 tracing::debug!("{} [hello]", dir.arrow());
@@ -163,6 +203,11 @@ impl Interceptor {
             }
             Message::Text { kind, text } => {
                 self.log.text(dir, kind_name(kind), &text);
+                if dir == Direction::ToServer && kind == MessageType::GenericText {
+                    if let Some(v) = login::rewrite(self, &text) {
+                        return v;
+                    }
+                }
                 match dir {
                     Direction::ToServer => self.on_client_text(&text),
                     Direction::ToClient => {
@@ -189,6 +234,7 @@ impl Interceptor {
 
     fn on_client_text(&mut self, text: &str) -> Verdict {
         super::recorder::client_text(self, text);
+        super::autobuy::note_client(&mut self.autobuy, text);
         let tp = TextPacket::parse(text);
         match tp.get("action") {
             Some("input") => {
@@ -372,7 +418,9 @@ impl Interceptor {
             // Remember our real name/skin so /nick and /skin can undo.
             Some("OnNameChanged") if Some(pkt.net_id) == self.session.net_id => {
                 if let Some(name) = vl.get(1).and_then(Variant::as_str) {
-                    self.session.raw_name = Some(name.to_string());
+                    let name = name.to_string();
+                    self.session.raw_name = Some(name.clone());
+                    name_ping::base(self, name);
                 }
                 Verdict::Forward
             }
@@ -424,7 +472,17 @@ impl Interceptor {
                     super::info::note_world_owner(self, text);
                 }
                 self.track_collected(&vl);
-                self.check_spin(pkt, vl, 1)
+                // Spins are recognised on the original text and annotated
+                // first; then every server console line gets the proxy tag.
+                let mut pkt = pkt;
+                let mut vl = vl;
+                let mut changed = self.annotate_spin(&mut pkt, &mut vl, 1);
+                changed |= super::info::prefix_console(&mut vl, 1);
+                if !changed {
+                    return Verdict::Forward;
+                }
+                pkt.extra = vl.serialize();
+                Verdict::Replace(Message::Game(pkt).encode())
             }
             Some("OnDialogRequest") => self.on_server_dialog(pkt, vl),
             _ => Verdict::Forward,
@@ -439,6 +497,7 @@ impl Interceptor {
                 super::collect::reset(self);
                 self.world = Some(map);
                 super::vends::record_world(self);
+                super::crime::on_enter_world(self);
             }
             Err(e) => {
                 // Keep the raw map so the parser can be fixed against it.
@@ -470,15 +529,25 @@ impl Interceptor {
                 self.session.player_raw.insert(id, raw.to_string());
             }
             social::on_player_joined(self, &name);
-            return social::hide_spawn_name(self, pkt, vl, &name).unwrap_or(Verdict::Forward);
+            return social::rewrite_spawn(self, pkt, vl, &name).unwrap_or(Verdict::Forward);
         }
         self.session.net_id = net_id;
         self.session.user_id = spawn.get("userID").and_then(|v| v.parse().ok());
+        // The spawn carries our position; without it a warp target would wait
+        // for the first movement packet, which never comes if we stand still.
+        if let Some((x, y)) = spawn.get("posXY").and_then(|v| v.split_once('|')) {
+            if let (Ok(x), Ok(y)) = (x.parse(), y.parse()) {
+                self.session.pos = Some((x, y));
+            }
+        }
         if let (Some(user), Some(n)) = (self.session.user_id, name.as_ref()) {
             self.session.known_users.insert(user as u32, n.clone());
         }
         self.session.name = name;
         self.session.raw_name = spawn.get("name").map(String::from);
+        if let Some(raw) = self.session.raw_name.clone() {
+            name_ping::base(self, raw);
+        }
         if let Some(c) = spawn.get("country") {
             self.session.country = c.split('|').next().map(String::from);
         }
@@ -509,8 +578,16 @@ impl Interceptor {
 
     fn on_server_dialog(&mut self, pkt: GameUpdatePacket, mut vl: VariantList) -> Verdict {
         let markup = vl.get(1).and_then(Variant::as_str).unwrap_or_default().to_string();
-        if markup.contains("Growtopia Gazette") {
-            self.features.news = Some(markup.clone());
+        if markup.contains("Growtopia Gazette") || markup.contains("dialog_name|gazette") {
+            // Keep the original for reference, but show our own bulletin with
+            // live ping, name, moderators and player count instead.
+            self.features.news = Some(markup);
+            let own = self.style_dialog(tools::gazette_markup(self));
+            self.emit(Effect::dialog(own));
+            if self.northgems_status.is_none() {
+                super::northgems::gazette(self);
+            }
+            return Verdict::Drop;
         }
         if let Some(v) = tools::auto_change(self, &markup) {
             return v;
@@ -521,6 +598,21 @@ impl Interceptor {
         }
         // `/autosurg`: the next Surg-E's popup, answered like Okay.
         if super::surgery::on_surge_popup(self, &markup) {
+            return Verdict::Drop;
+        }
+        // `/ab`: the Purchase Confirmation is answered, the amount field filled.
+        match super::autobuy::on_server_dialog(self, &markup) {
+            Some(super::autobuy::Action::Hidden) => return Verdict::Drop,
+            Some(super::autobuy::Action::Rewritten(replaced)) => {
+                vl.0[1] = Variant::String(self.style_dialog(replaced));
+                let mut pkt = pkt;
+                pkt.extra = vl.serialize();
+                return Verdict::Replace(Message::Game(pkt).encode());
+            }
+            None => {}
+        }
+        // `/crime`: the crimefight window, answered and hidden.
+        if super::crime::on_server_dialog(self, &markup) {
             return Verdict::Drop;
         }
         // `/autosurg`: the marked tool, or answered automatically and hidden.
@@ -586,11 +678,20 @@ impl Interceptor {
 
     /// Roulette result in argument `text_index`: show it now and mark it `[REAL]`.
     fn check_spin(&mut self, mut pkt: GameUpdatePacket, mut vl: VariantList, text_index: usize) -> Verdict {
-        if !self.roulette.enabled {
+        if !self.annotate_spin(&mut pkt, &mut vl, text_index) {
             return Verdict::Forward;
         }
+        pkt.extra = vl.serialize();
+        Verdict::Replace(Message::Game(pkt).encode())
+    }
+
+    /// Rewrites a roulette line in place; `true` when the text changed.
+    fn annotate_spin(&mut self, pkt: &mut GameUpdatePacket, vl: &mut VariantList, text_index: usize) -> bool {
+        if !self.roulette.enabled {
+            return false;
+        }
         let Some(spin) = vl.get(text_index).and_then(Variant::as_str).and_then(roulette::parse_spin) else {
-            return Verdict::Forward;
+            return false;
         };
         tracing::info!(
             "spin: {} got {} (delay {}ms, net_id {}, {})",
@@ -607,11 +708,10 @@ impl Interceptor {
         }
         let text = vl.get(text_index).and_then(Variant::as_str).unwrap_or_default();
         vl.0[text_index] = Variant::String(roulette::annotate(text, &spin, self.roulette.mode));
-        pkt.extra = vl.serialize();
         if self.roulette.instant {
             pkt.value = 0; // CallFunction delay in ms
         }
-        Verdict::Replace(Message::Game(pkt).encode())
+        true
     }
 
     /// Answers the dialog of a proxy-requested drop; `owned` is the dialog's pre-filled count.
@@ -760,8 +860,38 @@ mod tests {
         assert_eq!(ic.handle(Direction::ToServer, &cmd), Verdict::Drop);
         let dialogs = opened_dialogs(ic.take_effects());
         assert_eq!(dialogs.len(), 1);
-        assert!(dialogs[0].contains("end_dialog|gtproxy_status|Close||"));
+        assert!(dialogs[0].contains("end_dialog|zephyr_status|Close||"));
         assert!(dialogs[0].contains("`wSTART``"));
+    }
+
+    #[test]
+    fn original_gazette_is_replaced_by_the_zephyr_one() {
+        let mut ic = interceptor();
+        ic.session.name = Some("Tester".into());
+        ic.northgems_status = Some(crate::proxy::northgems::Status {
+            online: 42,
+            stale: false,
+            mods: vec!["windyplay - Online".into()],
+        });
+        let original = call(vec![
+            Variant::String("OnDialogRequest".into()),
+            Variant::String(
+                "set_default_color|`o\nadd_label_with_icon|big|`wThe Growtopia Gazette``|left|5016|\nend_dialog|gazette|Close||\n"
+                    .into(),
+            ),
+        ]);
+        assert_eq!(ic.handle(Direction::ToClient, &original), Verdict::Drop);
+        let dialogs = opened_dialogs(ic.take_effects());
+        assert_eq!(dialogs.len(), 1, "only our dialog reaches the client");
+        assert!(dialogs[0].contains("ZephyrProxy Gazette"));
+        assert!(dialogs[0].contains("Tester"));
+        assert!(dialogs[0].contains("windyplay - Online"));
+        assert!(dialogs[0].contains("`w42``"));
+
+        // `/news` reopens the same dialog.
+        let news = encode_text(MessageType::GenericText, "action|input\n|text|/news\n");
+        assert_eq!(ic.handle(Direction::ToServer, &news), Verdict::Drop);
+        assert!(opened_dialogs(ic.take_effects())[0].contains("ZephyrProxy Gazette"));
     }
 
     #[test]
@@ -769,16 +899,16 @@ mod tests {
         let mut ic = interceptor();
         let refresh = encode_text(
             MessageType::GenericText,
-            "action|dialog_return\ndialog_name|gtproxy_status\nbuttonClicked|commands\n",
+            "action|dialog_return\ndialog_name|zephyr_status\nbuttonClicked|commands\n",
         );
         assert_eq!(ic.handle(Direction::ToServer, &refresh), Verdict::Drop);
         let dialogs = opened_dialogs(ic.take_effects());
-        assert!(dialogs[0].contains("end_dialog|gtproxy_commands|"));
+        assert!(dialogs[0].contains("end_dialog|zephyr_commands|"));
 
         let before = ic.log.variant;
         let toggle = encode_text(
             MessageType::GenericText,
-            "action|dialog_return\ndialog_name|gtproxy_status\nbuttonClicked|log_variant\n",
+            "action|dialog_return\ndialog_name|zephyr_status\nbuttonClicked|log_variant\n",
         );
         assert_eq!(ic.handle(Direction::ToServer, &toggle), Verdict::Drop);
         assert_eq!(ic.log.variant, !before);

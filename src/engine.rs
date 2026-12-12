@@ -49,13 +49,15 @@ impl Engine {
             None
         };
 
-        crate::report::start(&cfg.report);
+        crate::report::start(&cfg);
         let thread = std::thread::Builder::new()
             .name("proxy".into())
             .spawn({
                 let shared = shared.clone();
                 move || {
+                    let alive = shared.clone();
                     let result = serve(cfg, shared);
+                    alive.note_finished();
                     if let Err(e) = &result {
                         tracing::error!("proxy stopped: {e:#}");
                     }
@@ -65,11 +67,6 @@ impl Engine {
             })
             .context("cannot start the proxy thread")?;
         Ok(Self { shared, thread: Some(thread) })
-    }
-
-    /// True once the proxy has stopped on its own (port in use, crash...).
-    pub fn is_finished(&self) -> bool {
-        self.thread.as_ref().is_none_or(|t| t.is_finished())
     }
 
     /// Stops the proxy and waits for the hosts file to be restored.

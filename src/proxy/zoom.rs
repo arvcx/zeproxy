@@ -8,7 +8,7 @@
 //!
 //! `/zoom <level>` sets a level directly with `OnZoomCamera` (0.1 = furthest).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::protocol::{TextPacket, Variant};
 
@@ -21,9 +21,20 @@ pub const MAX_ZOOM: f32 = 4.0;
 
 /// On by default.
 static ENABLED: AtomicBool = AtomicBool::new(true);
+/// Last level we asked the client for. Stored as bits so it fits an atomic.
+static LAST_LEVEL: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
+}
+
+/// Ask the client for a zoom level over `ms` milliseconds.
+pub fn apply(ic: &mut Interceptor, level: f32, ms: i32) {
+    LAST_LEVEL.store(level.to_bits(), Ordering::Relaxed);
+    ic.emit(Effect::client_call(
+        -1,
+        vec![Variant::String("OnZoomCamera".into()), Variant::Float(level), Variant::Signed(ms)],
+    ));
 }
 
 pub fn set_enabled(on: bool) -> Result<(), String> {
@@ -55,10 +66,7 @@ pub fn zoom(ic: &mut Interceptor, args: &[&str]) {
         }
         Some(v) => match v.parse::<f32>() {
             Ok(l) if (MIN_ZOOM..=MAX_ZOOM).contains(&l) => {
-                ic.emit(Effect::client_call(
-                    -1,
-                    vec![Variant::String("OnZoomCamera".into()), Variant::Float(l), Variant::Signed(500)],
-                ));
+                apply(ic, l, 500);
                 say(ic, format!("Zoom `w{l}``"));
             }
             _ => warn(ic, format!("Usage: {p}zoom  or  {p}zoom <{MIN_ZOOM}-{MAX_ZOOM}>")),

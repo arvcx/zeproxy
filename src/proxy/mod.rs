@@ -30,11 +30,18 @@ mod vends;
 mod warp;
 mod history;
 mod info;
+mod northgems;
+mod gtmart;
+mod crime;
+mod visual;
+mod autobuy;
+mod socks;
 mod pathing;
 mod collect;
 mod dropall;
 mod surgery;
 mod recorder;
+mod capture;
 mod render;
 mod surgstats;
 mod check;
@@ -42,8 +49,16 @@ mod check;
 mod feature_tests;
 mod interceptor;
 mod log;
+mod login;
+mod name_ping;
 mod roulette;
 mod session;
+pub(crate) mod socks5;
+
+/// Name, usage and short help of every in-game command, for the console's `help all`.
+pub fn command_catalog() -> Vec<(&'static str, &'static str, &'static str)> {
+    commands::catalog()
+}
 
 use anyhow::{Context, Result};
 use rusty_enet as enet;
@@ -53,6 +68,7 @@ use std::time::Duration;
 
 use crate::config::Config;
 use crate::items::ItemNames;
+use crate::protocol::Message;
 use crate::state::Shared;
 use effect::{Effect, Scheduler};
 use interceptor::{Interceptor, Verdict};
@@ -75,6 +91,11 @@ impl Direction {
 }
 
 type Host = enet::Host<UdpSocket>;
+type UpstreamHost = enet::Host<socks5::UpstreamSocket>;
+
+/// `/restart`: set by a command, watched by the console so it can stop the
+/// proxy cleanly (hosts file restored) and start a fresh process.
+pub static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct Pending {
     channel: u8,
@@ -85,7 +106,7 @@ struct Pending {
 struct Bridge {
     shared: Arc<Shared>,
     downstream: Host,
-    upstream: Host,
+    upstream: UpstreamHost,
     game: Option<enet::PeerID>,
     server: Option<enet::PeerID>,
     server_ready: bool,
@@ -101,9 +122,9 @@ pub fn run(cfg: Arc<Config>, shared: Arc<Shared>) -> Result<()> {
     let bind = format!("{}:{}", cfg.proxy.local_ip, cfg.proxy.enet_port);
     let down_sock = UdpSocket::bind(&bind).with_context(|| format!("cannot bind ENet on {bind}"))?;
     let downstream = Host::new(down_sock, host_settings(4, true)).context("failed to create ENet server")?;
-    let up_sock = UdpSocket::bind("0.0.0.0:0")?;
+    let up_sock = socks5::UpstreamSocket::new(&cfg)?;
     // One slot: the integrity bytes always use slot 0, so it must be the live server peer.
-    let upstream = Host::new(up_sock, host_settings(1, false)).context("failed to create ENet client")?;
+    let upstream = UpstreamHost::new(up_sock, host_settings(1, false)).context("failed to create ENet client")?;
     tracing::info!("ENet proxy listening on {bind}");
 
     let mut ic = Interceptor::with_items(cfg.clone(), Arc::new(ItemNames::load()));
@@ -202,6 +223,7 @@ impl Bridge {
             fast_trash: ic.fast_trash,
             teleport: ic.teleport.enabled,
             teleport_step_ms: ic.teleport.step.as_millis() as u64,
+            teleport_key: ic.teleport.hotkey.to_string(),
             wheel_zoom: zoom::enabled(),
             hide_clothes: f.hide_clothes,
             me: f.me,
@@ -422,18 +444,29 @@ impl Bridge {
 
     fn apply(&mut self, e: Effect) {
         match e {
-            Effect::ToClient(data) => self.to_client(0, data, enet::PacketKind::Reliable),
-            Effect::ToServer(data) => self.to_server(0, data, enet::PacketKind::Reliable),
+            Effect::ToClient(data) => {
+                if self.ic.capture.enabled() {
+                    if let Some(msg) = Message::decode(&data) { self.ic.capture.observe(Direction::ToClient, &msg, &data, "proxy"); }
+                }
+                self.to_client(0, data, enet::PacketKind::Reliable)
+            }
+            Effect::ToServer(data) => {
+                if self.ic.capture.enabled() {
+                    if let Some(msg) = Message::decode(&data) { self.ic.capture.observe(Direction::ToServer, &msg, &data, "proxy"); }
+                }
+                self.to_server(0, data, enet::PacketKind::Reliable)
+            }
             Effect::Later(delay, inner) => self.scheduler.push(delay, *inner),
         }
     }
 
     fn update_link(&mut self) {
-        let rtt = |host: &mut Host, id: Option<enet::PeerID>| {
-            id.map(|id| host.peer_mut(id).round_trip_time())
+        self.ic.link.client_rtt = self.game.map(|id| self.downstream.peer_mut(id).round_trip_time());
+        self.ic.link.server_rtt = if self.server_ready {
+            self.server.map(|id| self.upstream.peer_mut(id).round_trip_time())
+        } else {
+            None
         };
-        self.ic.link.client_rtt = rtt(&mut self.downstream, self.game);
-        self.ic.link.server_rtt = if self.server_ready { rtt(&mut self.upstream, self.server) } else { None };
     }
 }
 
@@ -497,6 +530,11 @@ mod tests {
         cfg.proxy.enet_port = PROXY_PORT;
         cfg.log.text = false;
         cfg.log.variant = false;
+        // The developer's real settings.json must not decide this test: `/me` mode
+        // there would rewrite the chat line before it reaches the fake server.
+        let settings = format!("target/test-settings-{}.json", std::process::id());
+        let _ = std::fs::remove_file(&settings);
+        cfg.system.settings_path = settings;
         let cfg = Arc::new(cfg);
         let shared = Arc::new(Shared::default());
 
@@ -591,5 +629,123 @@ mod tests {
 
         shared.request_stop();
         bridge.join().unwrap();
+    }
+
+    /// The same bridge, but the upstream ENet socket travels through a SOCKS5
+    /// `UDP ASSOCIATE` relay: the exact path gameplay needs when the home IP
+    /// is shadow-banned. A fake SOCKS5 proxy sits in front of the fake server.
+    #[test]
+    fn bridges_through_a_socks5_udp_relay() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let port = PROXY_PORT + 1;
+        let mut cfg = Config::default();
+        cfg.proxy.enet_port = port;
+        cfg.log.text = false;
+        cfg.log.variant = false;
+        let settings = format!("target/test-settings-{}.json", std::process::id());
+        let _ = std::fs::remove_file(&settings);
+        cfg.system.settings_path = settings;
+
+        // Fake SOCKS5 proxy: TCP control that answers UDP ASSOCIATE, plus a UDP
+        // socket that relays datagrams both ways for as long as the bridge lives.
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        cfg.upstream.socks5 = format!("socks5://{}", tcp.local_addr().unwrap());
+        let relay_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay_addr = relay_udp.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let control = std::thread::spawn(move || {
+            let (mut s, _) = tcp.accept().unwrap();
+            let mut greeting = [0u8; 3];
+            s.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [5, 1, 0], "no-auth greeting");
+            s.write_all(&[5, 0]).unwrap();
+            let mut request = [0u8; 10];
+            s.read_exact(&mut request).unwrap();
+            assert_eq!(request, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0], "UDP ASSOCIATE for 0.0.0.0:0");
+            let SocketAddr::V4(v4) = relay_addr else { unreachable!() };
+            let mut reply = vec![5, 0, 0, 1];
+            reply.extend_from_slice(&v4.ip().octets());
+            reply.extend_from_slice(&relay_addr.port().to_be_bytes());
+            s.write_all(&reply).unwrap();
+            // Hold the association open until the bridge drops the control TCP.
+            let mut sink = [0u8; 1];
+            let _ = s.read(&mut sink);
+        });
+
+        let relay = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                let mut buf = [0u8; 4096];
+                let mut client: Option<SocketAddr> = None;
+                let mut server: Option<SocketAddr> = None;
+                relay_udp.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+                while !stop.load(Ordering::Relaxed) {
+                    let Ok((n, from)) = relay_udp.recv_from(&mut buf) else { continue };
+                    if Some(from) == server {
+                        // A datagram from the real server: wrap it and hand it back.
+                        let (dst, target) = (server.unwrap(), client.unwrap());
+                        let mut out = vec![0, 0, 0, 1];
+                        if let SocketAddr::V4(v4) = dst {
+                            out.extend_from_slice(&v4.ip().octets());
+                        }
+                        out.extend_from_slice(&dst.port().to_be_bytes());
+                        out.extend_from_slice(&buf[..n]);
+                        let _ = relay_udp.send_to(&out, target);
+                        continue;
+                    }
+                    // Otherwise it is the proxy: strip the header and forward.
+                    assert_eq!(&buf[..4], &[0, 0, 0, 1], "IPv4 SOCKS5 UDP header");
+                    let ip = std::net::Ipv4Addr::from(<[u8; 4]>::try_from(&buf[4..8]).unwrap());
+                    let port = u16::from_be_bytes(<[u8; 2]>::try_from(&buf[8..10]).unwrap());
+                    let dst = SocketAddr::from((ip, port));
+                    client = Some(from);
+                    server = Some(dst);
+                    let _ = relay_udp.send_to(&buf[10..n], dst);
+                }
+            }
+        });
+
+        let cfg = Arc::new(cfg);
+        let shared = Arc::new(Shared::default());
+        let mut main_srv = host(true, "127.0.0.1:0");
+        let main_addr = main_srv.socket().local_addr().unwrap();
+        shared.set_server_data_upstream(main_addr);
+
+        let bridge = std::thread::spawn({
+            let (cfg, shared) = (cfg.clone(), shared.clone());
+            move || run(cfg, shared).unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(250));
+
+        // The client talks to the proxy directly; the proxy reaches the server
+        // only through the relay, so a reply proves the whole SOCKS5 path.
+        let mut client = host(false, "127.0.0.1:0");
+        let proxy_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        client.connect(proxy_addr, 2, 0).unwrap();
+        let srv_peer = wait(&mut [&mut client, &mut main_srv], |i, e| match (i, e) {
+            (1, enet::EventNoRef::Connect { peer, .. }) => Some(peer),
+            _ => None,
+        });
+        main_srv
+            .peer_mut(srv_peer)
+            .send(0, &enet::Packet::reliable(Message::ServerHello.encode()))
+            .unwrap();
+        wait(&mut [&mut client, &mut main_srv], |i, e| match (i, e) {
+            (0, enet::EventNoRef::Receive { packet, .. }) => {
+                assert!(matches!(Message::decode(packet.data()), Some(Message::ServerHello)));
+                Some(())
+            }
+            _ => None,
+        });
+
+        shared.request_stop();
+        bridge.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        relay.join().unwrap();
+        control.join().unwrap();
     }
 }

@@ -18,6 +18,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::config::Config;
 use crate::dns;
 use crate::protocol::TextPacket;
+use crate::proxy::socks5::Socks5Proxy;
 use crate::state::Shared;
 
 const SERVER_DATA_PATH: &str = "/growtopia/server_data.php";
@@ -39,7 +40,7 @@ pub async fn serve(cfg: Arc<Config>, shared: Arc<Shared>, tls: Arc<rustls::Serve
             let tls = match acceptor.accept(tcp).await {
                 Ok(s) => s,
                 Err(e) => {
-                    tracing::warn!("TLS handshake with {peer} failed: {e} (is the CA installed? `gtproxy cert install`)");
+                    tracing::warn!("TLS handshake with {peer} failed: {e} (is the CA installed? `zephyrproxy cert install`)");
                     shared.note_tls_failure();
                     return;
                 }
@@ -106,18 +107,28 @@ async fn forward_server_data(cfg: &Config, user_agent: &str, body: Bytes) -> Res
 }
 
 async fn fetch_one(cfg: &Config, host: &str, user_agent: &str, body: Bytes) -> Result<String> {
-    let ip = {
-        let host = host.to_string();
-        let dns_server = cfg.upstream.dns_server.clone();
-        tokio::task::spawn_blocking(move || dns::resolve_a(&host, &dns_server)).await??
-    };
-    tracing::debug!("{host} resolves to {ip}");
-
-    let client = reqwest::Client::builder()
-        .resolve(host, SocketAddr::new(ip.into(), 443))
+    let mut builder = reqwest::Client::builder()
         .danger_accept_invalid_certs(!cfg.upstream.verify_tls)
-        .timeout(Duration::from_secs(10))
-        .build()?;
+        .timeout(Duration::from_secs(10));
+
+    if cfg.upstream.socks5.trim().is_empty() {
+        // Resolve through our own DNS server, not the hosts file we just edited.
+        let ip = {
+            let host = host.to_string();
+            let dns_server = cfg.upstream.dns_server.clone();
+            tokio::task::spawn_blocking(move || dns::resolve_a(&host, &dns_server)).await??
+        };
+        tracing::debug!("{host} resolves to {ip}");
+        builder = builder.resolve(host, SocketAddr::new(ip.into(), 443));
+    } else {
+        // socks5h:// makes the proxy resolve the host; a local `.resolve()`
+        // would pin the real IP and defeat that, plus hit our hosts file.
+        let proxy = Socks5Proxy::parse(&cfg.upstream.socks5)?;
+        tracing::info!("server_data via SOCKS5 {}:{}", proxy.host, proxy.port);
+        builder = builder.proxy(reqwest::Proxy::all(proxy.http_url())?);
+    }
+
+    let client = builder.build()?;
     let res = client
         .post(format!("https://{host}{SERVER_DATA_PATH}"))
         .header("User-Agent", user_agent)

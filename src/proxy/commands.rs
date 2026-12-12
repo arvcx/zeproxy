@@ -11,7 +11,8 @@ use super::interceptor::Interceptor;
 use super::fast_item::{LOCKS, PlannedDrop};
 use super::roulette::SpinMode;
 use super::tools;
-use super::{check, chat_tools, collect, dropall, recorder, render, surgery, surgstats, fake_drop, history, info, pathing, scan, vends, settings, social, stats, teleport, worlds, zoom};
+use super::{autobuy, check, chat_tools, collect, crime, dropall, northgems, gtmart, recorder, render, surgery, surgstats, fake_drop, history, info, pathing, scan, vends, settings, social, stats, teleport, visual, worlds, zoom};
+use super::socks as socks_cmd;
 
 /// Largest stack the game allows in one inventory slot.
 const MAX_STACK: u32 = 200;
@@ -29,6 +30,7 @@ struct Command {
 }
 
 const COMMANDS: &[Command] = &[
+    Command { name: "alias", usage: "", help: "list all short command aliases", run: alias_help },
     Command { name: "proxyhelp", usage: "", help: "window with all proxy commands", run: proxy_help },
     Command { name: "proxy", usage: "", help: "open the proxy status window", run: status },
     Command { name: "warp", usage: "<world>", help: "go to a world (fast, 3 s cooldown)", run: super::warp::warp },
@@ -63,6 +65,8 @@ const COMMANDS: &[Command] = &[
     Command { name: "spam", usage: "[stop]", help: "auto spam window", run: tools::spam },
     Command { name: "country", usage: "<code|off>", help: "change your flag (only you see it)", run: tools::country },
     Command { name: "nick", usage: "<name>", help: "change your name (only you see it)", run: tools::nick },
+    Command { name: "zep", usage: "", help: "Zephyr look: colourful name and Japanese flag", run: tools::zephyr },
+    Command { name: "hide", usage: "[off]", help: "show every other player as Zephyr", run: social::hide },
     Command { name: "skin", usage: "<code>", help: "change your skin colour (only you see it)", run: tools::skin },
     Command { name: "ui", usage: "[off]", help: "dialog background colour", run: tools::ui },
     Command { name: "news", usage: "", help: "show the Growtopia Gazette again", run: tools::news },
@@ -73,6 +77,7 @@ const COMMANDS: &[Command] = &[
     Command { name: "list", usage: "[number]", help: "saved worlds window, or warp to one", run: worlds::list },
     Command { name: "hideclothes", usage: "", help: "hide other players' clothes", run: social::hideclothes },
     Command { name: "hidename", usage: "[name]", help: "hide a player's name tag", run: social::hidename },
+    Command { name: "ghost", usage: "", help: "reveal invisible players (mods/ghosts)", run: social::ghost },
     Command { name: "autopullpage", usage: "", help: "auto pull list window", run: social::autopull_page },
     Command { name: "autobanpage", usage: "", help: "auto ban list window", run: social::autoban_page },
     Command { name: "addpull", usage: "<name>", help: "add to the auto pull list", run: social::add_pull },
@@ -84,13 +89,26 @@ const COMMANDS: &[Command] = &[
     Command { name: "calc", usage: "<expression>", help: "calculator, e.g. 25+50*2", run: chat_tools::calc },
     Command { name: "timer", usage: "", help: "start/stop an on-screen timer", run: chat_tools::timer },
     Command { name: "pingalert", usage: "[ms|off]", help: "warn when ping gets high", run: chat_tools::ping_alert },
+    Command { name: "ping", usage: "", help: "show game/proxy and proxy/server ping", run: ping },
+    Command { name: "server", usage: "", help: "show the server the proxy is connected to", run: server_info },
+    Command { name: "uid", usage: "[name]", help: "show netID/userID of a player (or yourself)", run: uid },
+    Command { name: "automsg", usage: "[message|off]", help: "whisper a greeting when someone joins", run: social::auto_msg },
+    Command { name: "mods", usage: "", help: "list active moderators from northgems.net", run: northgems::mods },
+    Command { name: "online", usage: "", help: "show the player count from northgems.net", run: northgems::online },
+    Command { name: "nameping", usage: "[on|off]", help: "show your ping next to your name in game", run: super::name_ping::command },
     Command { name: "spinstats", usage: "", help: "roulette statistics window", run: stats::spinstats },
     Command { name: "chat", usage: "<text>", help: "send a chat line or game command (e.g. /pull name)", run: chat },
     Command { name: "vendfind", usage: "[item]", help: "search the vending machines seen in worlds", run: vends::vendfind },
+    Command { name: "vend", usage: "<item>", help: "find vends on gtmart.shop and warp to one", run: gtmart::vend },
+    Command { name: "crime", usage: "[on|off|status|delay ms]", help: "break Crime In Progress blocks and play the fight", run: crime::crime },
+    Command { name: "visual", usage: "title [text] | item <name> [n] | clear", help: "title tag and items only your client shows", run: visual::visual },
+    Command { name: "ab", usage: "[on|off|<amount>]", help: "buy from a vend without the confirmation window", run: autobuy::ab },
+    Command { name: "socks", usage: "<url|host:port:user:pass> | off | test | udp on|off", help: "route all traffic through a SOCKS5 proxy", run: socks_cmd::socks },
+    Command { name: "restart", usage: "", help: "restart the proxy (applies config.toml changes)", run: restart },
     Command { name: "scan", usage: "[blocks|bg|float] [name]", help: "Growscan: blocks and floating items in this world", run: scan::scan },
     Command { name: "dlocal", usage: "[amount|clear]", help: "fake Dirt drop only you can see", run: fake_drop::dlocal },
     Command { name: "zoom", usage: "[level]", help: "unlimited zoom on/off, or set a level", run: zoom::zoom },
-    Command { name: "tp", usage: "[x y | speed ms]", help: "Ctrl+click teleport on/off, or go to a tile", run: teleport::tp },
+    Command { name: "tp", usage: "[x y | speed ms | key combo]", help: "click teleport on/off, go to a tile, or bind the trigger key", run: teleport::tp },
     Command { name: "gs", usage: "", help: "Growscan shortcut", run: scan::scan },
     Command { name: "blocks", usage: "", help: "Growscan: world blocks", run: scan::blocks },
     Command { name: "items", usage: "", help: "Growscan: floating items", run: scan::items },
@@ -100,7 +118,7 @@ const COMMANDS: &[Command] = &[
     Command { name: "tpto", usage: "<player>", help: "walk next to a player", run: pathing::tpto },
     Command { name: "collect", usage: "[now]", help: "collect window: range, one item or all, auto collect", run: collect::collect },
     Command { name: "autocollect", usage: "", help: "collect window", run: collect::collect },
-    Command { name: "ac", usage: "", help: "auto collect on/off", run: collect::ac },
+    Command { name: "ac", usage: "[on|off|1|0|enable|disable]", help: "auto collect on/off (no argument toggles)", run: collect::ac },
     Command { name: "door", usage: "<door ID>", help: "go to a door of this world", run: pathing::door },
     Command { name: "admin", usage: "", help: "lock owners and who has access", run: info::admin },
     Command { name: "locked", usage: "", help: "doors and their labels", run: info::locked },
@@ -111,12 +129,12 @@ const COMMANDS: &[Command] = &[
     Command { name: "hidelevel", usage: "", help: "hide \"You need to be Level\" text", run: info::hidelevel },
     Command { name: "minimal", usage: "", help: "hide proxy chat messages", run: info::minimal },
     Command { name: "record", usage: "[on|off]", help: "record dialogs and messages to record_log.txt", run: recorder::record },
+    Command { name: "capture", usage: "<on|off|status>", help: "save packet and dialog capture as JSONL", run: super::capture::command },
     Command { name: "autosurg", usage: "[off|assist|auto|next|briefs|food|delay ms]", help: "surgery help window: assisted or automatic", run: surgery::autosurg },
     Command { name: "surgstats", usage: "[reset]", help: "surgery statistics window", run: surgstats::surgstats },
     Command { name: "check", usage: "", help: "account: level, gems, untradeable items, active mods", run: check::check },
     Command { name: "chest", usage: "", help: "what the storage boxes in this world hold", run: check::chest },
     Command { name: "render", usage: "[25|50|100|open]", help: "save the world as a PNG picture", run: render::render_cmd },
-    Command { name: "terminal", usage: "[on|off]", help: "next start: terminal (on) or window (off)", run: info::terminal },
     Command { name: "rndm", usage: "", help: "warp to a random world", run: info::rndm },
     Command { name: "re", usage: "", help: "run the last command again", run: info::re },
     Command { name: "fastdrop", usage: "", help: "drop the whole stack without asking", run: fast_drop },
@@ -129,12 +147,131 @@ const COMMANDS: &[Command] = &[
     },
 ];
 
+/// Short forms accepted for the longer names above. One table keeps `run()`,
+/// `/alias` and `/proxyhelp` in sync. Exact command names always win, so an
+/// alias can never shadow an existing command.
+const ALIASES: &[(&str, &str)] = &[
+    // Navigation
+    ("w", "warp"),
+    ("b", "back"),
+    ("rl", "relog"),
+    ("ex", "exit"),
+    ("lo", "logoff"),
+    ("out", "logout"),
+    ("rd", "rndm"),
+    ("sv", "save"),
+    ("ssv", "setsave"),
+    ("sw", "sworld"),
+    ("li", "list"),
+    ("dr", "door"),
+    // Status and information
+    ("ph", "proxyhelp"),
+    ("px", "proxy"),
+    ("inv", "inventory"),
+    ("acc", "account"),
+    ("bal", "balance"),
+    ("ck", "check"),
+    ("ch", "chest"),
+    ("dbg", "debug"),
+    ("p", "ping"),
+    ("srv", "server"),
+    ("id", "uid"),
+    ("md", "mods"),
+    ("ol", "online"),
+    ("op", "options"),
+    ("asv", "autosave"),
+    ("lg", "log"),
+    // Drops and locks
+    ("fd", "fastdrop"),
+    ("ft", "fasttrash"),
+    ("rc", "record"),
+    ("rn", "render"),
+    ("dh", "drophistory"),
+    ("tr", "track"),
+    ("dc", "dlocal"),
+    // Roulette
+    ("ss", "spinstats"),
+    ("rt", "roulette"),
+    ("sp", "spin"),
+    ("sm", "spam"),
+    // Teleport, walking and scanning
+    ("t", "tp"),
+    ("z", "zoom"),
+    ("sc", "scan"),
+    ("pv", "pvend"),
+    ("pf", "pfind"),
+    ("tt", "tpto"),
+    ("vd", "vend"),
+    ("col", "collect"),
+    ("auc", "autocollect"),
+    // World owner and social tools
+    ("wr", "wrench"),
+    ("pa", "pullall"),
+    ("ka", "kickall"),
+    ("ba", "banall"),
+    ("hc", "hideclothes"),
+    ("hn", "hidename"),
+    ("gh", "ghost"),
+    ("ap", "autopullpage"),
+    ("abp", "autobanpage"),
+    ("bw", "banwords"),
+    // Chat and features
+    ("fm", "formalize"),
+    ("ca", "calc"),
+    ("ti", "timer"),
+    ("pga", "pingalert"),
+    ("am", "automsg"),
+    ("np", "nameping"),
+    ("zp", "zep"),
+    ("nz", "news"),
+    ("ml", "minimal"),
+    ("hl", "hidelevel"),
+    ("ct", "chat"),
+    ("as", "autosurg"),
+    ("st", "surgstats"),
+    ("tm", "terminal"),
+    // Vending
+    ("vc", "vendcopy"),
+    // Visuals
+    ("vis", "visual"),
+    // Autobuy and the proxy
+    ("autobuy", "ab"),
+    ("s5", "socks"),
+    ("rs", "restart"),
+];
+
+fn canonical(name: &str) -> &str {
+    if COMMANDS.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
+        return name;
+    }
+    ALIASES.iter()
+        .find(|(short, _)| short.eq_ignore_ascii_case(name))
+        .map_or(name, |(_, full)| *full)
+}
+
+fn aliases_for(name: &str) -> String {
+    ALIASES.iter()
+        .filter(|(_, full)| full.eq_ignore_ascii_case(name))
+        .map(|(short, _)| *short)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Name, usage and one-line help of every command, for the terminal's `help all`.
+pub fn catalog() -> Vec<(&'static str, &'static str, &'static str)> {
+    COMMANDS.iter().map(|c| (c.name, c.usage, c.help)).collect()
+}
+
 /// Returns `true` when the line was a proxy command and must not reach the server.
 pub fn run(ic: &mut Interceptor, line: &str) -> bool {
+    // The game strips the prefix before we see a chat command; the console
+    // sends the line as typed, so accept both `/warp` and `warp`.
+    let line = line.trim();
+    let line = line.strip_prefix(ic.cfg.command.prefix).unwrap_or(line).trim();
     let mut parts = line.split_whitespace();
     let Some(name) = parts.next() else { return false };
     let args: Vec<&str> = parts.collect();
-    let Some(cmd) = COMMANDS.iter().find(|c| c.name.eq_ignore_ascii_case(name)) else {
+    let Some(cmd) = COMMANDS.iter().find(|c| c.name.eq_ignore_ascii_case(canonical(name))) else {
         return false;
     };
     tracing::info!("command: {line}");
@@ -173,6 +310,19 @@ fn proxy_help(ic: &mut Interceptor, _: &[&str]) {
     commands_dialog(ic);
 }
 
+fn alias_help(ic: &mut Interceptor, _: &[&str]) {
+    let p = ic.cfg.command.prefix;
+    let mut dialog = Dialog::new("aliases").title("Command aliases", DEFAULT_ICON).spacer();
+    for (short, full) in ALIASES {
+        dialog = dialog.text(&format!("`w{p}{short}`` `s-> {p}{full}``"));
+    }
+    let dialog = dialog
+        .spacer()
+        .small("Full command names still work as before.")
+        .button("commands", "All commands");
+    tools::show(ic, dialog, "Close", "");
+}
+
 fn status(ic: &mut Interceptor, _: &[&str]) {
     let s = &ic.session;
     let l = &ic.log;
@@ -181,7 +331,7 @@ fn status(ic: &mut Interceptor, _: &[&str]) {
     let onoff = |b: bool| if b { "`2on``" } else { "`4off``" };
 
     let dialog = Dialog::new("status")
-        .title(&format!("GTProxy v{}", env!("CARGO_PKG_VERSION")), DEFAULT_ICON)
+        .title(&format!("Zephyr v{}", env!("CARGO_PKG_VERSION")), DEFAULT_ICON)
         .small(&format!("Running for {}", fmt_uptime(ic.started.elapsed())))
         .spacer()
         .heading("Connection")
@@ -221,6 +371,36 @@ fn status(ic: &mut Interceptor, _: &[&str]) {
         .button("refresh", "`2Refresh``")
         .button("commands", "Commands");
     tools::show(ic, dialog, "Close", "");
+}
+
+fn ping(ic: &mut Interceptor, _: &[&str]) {
+    let ms = |d: Option<Duration>| d.map_or("-".to_string(), |d| format!("{}ms", d.as_millis()));
+    say(ic, format!("ping game-proxy {} | proxy-server {}", ms(ic.link.client_rtt), ms(ic.link.server_rtt)));
+}
+
+fn server_info(ic: &mut Interceptor, _: &[&str]) {
+    match ic.session.server {
+        Some(addr) => say(ic, format!("server `w{addr}``")),
+        None => warn(ic, "no server yet"),
+    }
+}
+
+fn uid(ic: &mut Interceptor, args: &[&str]) {
+    if let Some(query) = args.first() {
+        match ic.session.find_player(query) {
+            Some((net, name)) => {
+                let user = ic.session.player_user.get(&net).map_or("-".to_string(), |u| u.to_string());
+                say(ic, format!("`w{name}``: netID {net}, userID {user}"));
+            }
+            None => warn(ic, format!("player `{query}` is not in this world")),
+        }
+        return;
+    }
+    match (ic.session.net_id, ic.session.user_id) {
+        (Some(net), Some(user)) => say(ic, format!("you: netID {net}, userID {user}")),
+        (Some(net), None) => say(ic, format!("you: netID {net}, userID -")),
+        _ => warn(ic, "your IDs are not known yet"),
+    }
 }
 
 fn drop_wl(ic: &mut Interceptor, args: &[&str]) {
@@ -286,6 +466,13 @@ fn fast_trash(ic: &mut Interceptor, _: &[&str]) {
     say(ic, format!("fast trash {state}"));
 }
 
+/// `/restart`: asks the console to stop the proxy cleanly and start again, so
+/// a `config.toml` change (SOCKS5, ports, game path) is applied.
+pub(super) fn restart(ic: &mut Interceptor, _: &[&str]) {
+    super::RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
+    say(ic, "Restarting the proxy...");
+}
+
 fn chat(ic: &mut Interceptor, args: &[&str]) {
     if args.is_empty() {
         return warn(ic, format!("usage: {}chat <text>", ic.cfg.command.prefix));
@@ -347,11 +534,14 @@ fn commands_dialog(ic: &mut Interceptor) {
     let p = ic.cfg.command.prefix;
     let mut dialog = Dialog::new("commands").title("Proxy commands", DEFAULT_ICON).spacer();
     for c in COMMANDS {
-        dialog = dialog.text(&format!("`w{p}{} {}`` `s- {}``", c.name, c.usage, c.help));
+        let alias = aliases_for(c.name);
+        let extra = if alias.is_empty() { String::new() } else { format!(" `6({alias})``") };
+        dialog = dialog.text(&format!("`w{p}{} {}`` `s- {}``{}", c.name, c.usage, c.help, extra));
     }
     let dialog = dialog
         .spacer()
         .small("Commands the proxy does not know are sent to the game as usual.")
+        .button("aliases", "Command aliases")
         .button("status", "Back to status");
     tools::show(ic, dialog, "Close", "");
 }
@@ -366,10 +556,14 @@ pub fn on_dialog(ic: &mut Interceptor, ret: DialogReturn) {
         || stats::on_dialog(ic, &ret)
         || scan::on_dialog(ic, &ret)
         || vends::on_dialog(ic, &ret)
+        || gtmart::on_dialog(ic, &ret)
         || history::on_dialog(ic, &ret)
         || collect::on_dialog(ic, &ret)
         || dropall::on_dialog(ic, &ret)
         || surgery::on_dialog(ic, &ret)
+        || crime::on_dialog(ic, &ret)
+        || autobuy::on_dialog(ic, &ret)
+        || socks_cmd::on_dialog(ic, &ret)
         || surgstats::on_dialog(ic, &ret)
     {
         return;
@@ -380,8 +574,10 @@ pub fn on_dialog(ic: &mut Interceptor, ret: DialogReturn) {
         status(ic, &[]);
     };
     match (ret.name, ret.button) {
+        ("gazette", Some("refresh")) => tools::news(ic, &[]),
         (_, Some("refresh")) | (_, Some("status")) => status(ic, &[]),
         (_, Some("commands")) => commands_dialog(ic),
+        (_, Some("aliases")) => alias_help(ic, &[]),
         ("status", Some("log_text")) => toggle(ic, |ic| &mut ic.log.text),
         ("status", Some("log_game")) => toggle(ic, |ic| &mut ic.log.game_packet),
         ("status", Some("log_variant")) => toggle(ic, |ic| &mut ic.log.variant),
@@ -516,6 +712,29 @@ mod tests {
     }
 
     #[test]
+    fn aliases_resolve_without_shadowing_full_names() {
+        assert_eq!(canonical("W"), "warp");
+        assert_eq!(canonical("w"), "warp");
+        assert_eq!(canonical("warp"), "warp");
+        // Existing commands and unknown lines are left alone.
+        assert_eq!(canonical("re"), "re");
+        assert_eq!(canonical("not_a_command"), "not_a_command");
+        assert_eq!(aliases_for("warp"), "w");
+        assert!(aliases_for("re").is_empty());
+    }
+
+    #[test]
+    fn alias_runs_the_same_command() {
+        let mut ic = ic();
+        ic.session.enter_world("START".into());
+        assert!(run(&mut ic, "RL"));
+        let sent = server_texts(&ic.take_effects());
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with("action|quit_to_exit"));
+        assert_eq!(ic.features.last_command.as_deref(), Some("RL"));
+    }
+
+    #[test]
     fn log_toggle() {
         let mut ic = ic();
         let before = ic.log.game_packet;
@@ -523,5 +742,47 @@ mod tests {
         assert_eq!(ic.log.game_packet, !before);
         run(&mut ic, "log game off");
         assert!(!ic.log.game_packet);
+    }
+
+    fn console_has(effects: &[Effect], needle: &str) -> bool {
+        effects.iter().any(|e| match e {
+            Effect::ToClient(b) => String::from_utf8_lossy(b).contains(needle),
+            Effect::Later(_, inner) => console_has(std::slice::from_ref(inner), needle),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn ping_reports_both_links() {
+        let mut ic = ic();
+        ic.link.client_rtt = Some(Duration::from_millis(12));
+        ic.link.server_rtt = Some(Duration::from_millis(345));
+        assert!(run(&mut ic, "ping"));
+        let effects = ic.take_effects();
+        assert!(console_has(&effects, "12ms"));
+        assert!(console_has(&effects, "345ms"));
+    }
+
+    #[test]
+    fn server_reports_current_address() {
+        let mut ic = ic();
+        assert!(run(&mut ic, "server"));
+        assert_eq!(ic.take_effects().len(), 1);
+        ic.session.server = Some("127.0.0.1:12345".parse().unwrap());
+        assert!(run(&mut ic, "server"));
+        let effects = ic.take_effects();
+        assert!(console_has(&effects, "127.0.0.1:12345"));
+    }
+
+    #[test]
+    fn uid_finds_player_by_prefix() {
+        let mut ic = ic();
+        ic.session.players.insert(7, "Alice".into());
+        ic.session.player_user.insert(7, 42);
+        assert!(run(&mut ic, "uid ali"));
+        let effects = ic.take_effects();
+        assert!(console_has(&effects, "Alice"));
+        assert!(console_has(&effects, "netID 7"));
+        assert!(console_has(&effects, "userID 42"));
     }
 }

@@ -1,7 +1,7 @@
 //! Local CA + server certificate for the HTTPS server_data.php bridge.
 //!
 //! Generated once into `cert_dir`. Installing the CA into the trust store is a
-//! separate, explicit step (`gtproxy cert install`) and is never done
+//! separate, explicit step (`zephyrproxy cert install`) and is never done
 //! automatically; it goes into the *current user* store, not the machine one.
 
 use anyhow::{Context, Result, bail};
@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use crate::hosts::DOMAINS;
 
-pub const CA_COMMON_NAME: &str = "gtproxy local CA";
+pub const CA_COMMON_NAME: &str = "zephyr local CA";
+/// CAs installed by older versions still need to be removable.
+const LEGACY_CA_COMMON_NAME: &str = "gtproxy local CA";
 
 pub struct CertPaths {
     pub ca_cert: PathBuf,
@@ -99,14 +101,29 @@ pub fn install(dir: &str) -> Result<()> {
 }
 
 pub fn uninstall() -> Result<()> {
-    run_certutil(&["-user", "-delstore", "Root", CA_COMMON_NAME])
+    let mut removed = false;
+    let mut last_err = None;
+    for name in [CA_COMMON_NAME, LEGACY_CA_COMMON_NAME] {
+        match run_certutil(&["-user", "-delstore", "Root", name]) {
+            Ok(()) => removed = true,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if removed { Ok(()) } else { Err(last_err.unwrap()) }
 }
 
 fn run_certutil(args: &[&str]) -> Result<()> {
     if !cfg!(windows) {
         bail!("certificate install is only automated on Windows; trust ca.pem manually");
     }
-    let status = std::process::Command::new("certutil")
+    let mut command = std::process::Command::new("certutil");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let status = command
         .args(args)
         .status()
         .context("failed to start certutil")?;

@@ -6,8 +6,11 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
-const BEGIN: &str = "# >>> gtproxy (auto, removed on exit)";
-const END: &str = "# <<< gtproxy";
+const BEGIN: &str = "# >>> zephyr (auto, removed on exit)";
+const END: &str = "# <<< zephyr";
+// Left over from older versions; remove those too so the hosts file stays clean.
+const LEGACY_BEGIN: &str = "# >>> gtproxy (auto, removed on exit)";
+const LEGACY_END: &str = "# <<< gtproxy";
 
 pub const DOMAINS: &[&str] = &[
     "www.growtopia1.com",
@@ -25,12 +28,12 @@ pub fn hosts_path() -> PathBuf {
     }
 }
 
-/// Removes any previous gtproxy block (e.g. after a crash) and adds a fresh one.
+/// Removes any previous Zephyr/gtproxy block (e.g. after a crash) and adds a fresh one.
 pub fn install(ip: &str) -> Result<()> {
     let path = hosts_path();
     let original = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
 
-    let backup = path.with_file_name("hosts.gtproxy.bak");
+    let backup = path.with_file_name("hosts.zephyr.bak");
     if !backup.exists() {
         std::fs::write(&backup, &original).with_context(|| format!("cannot write {}", backup.display()))?;
     }
@@ -79,16 +82,21 @@ fn line_ending(s: &str) -> &'static str {
 }
 
 fn strip_block(s: &str) -> String {
+    let current = strip_markers(s, BEGIN, END);
+    strip_markers(&current, LEGACY_BEGIN, LEGACY_END)
+}
+
+fn strip_markers(s: &str, begin: &str, end: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut inside = false;
     for line in s.split_inclusive('\n') {
         let t = line.trim_end();
-        if t == BEGIN {
+        if t == begin {
             inside = true;
             continue;
         }
         if inside {
-            if t == END {
+            if t == end {
                 inside = false;
             }
             continue;
@@ -101,8 +109,11 @@ fn strip_block(s: &str) -> String {
 fn flush_dns() {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
         let _ = std::process::Command::new("ipconfig")
             .arg("/flushdns")
+            .creation_flags(CREATE_NO_WINDOW)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
@@ -129,7 +140,10 @@ mod tests {
     #[test]
     fn strip_keeps_user_lines() {
         let user = "127.0.0.1 localhost\r\n10.0.0.1 nas\r\n";
-        let with_block = format!("{user}{BEGIN}\r\n127.0.0.1 growtopia1.com\r\n{END}\r\n# after\r\n");
+        let with_block = format!(
+            "{user}{LEGACY_BEGIN}\r\n127.0.0.1 growtopia1.com\r\n{LEGACY_END}\r\n\
+             {BEGIN}\r\n127.0.0.1 growtopia1.com\r\n{END}\r\n# after\r\n"
+        );
         assert_eq!(strip_block(&with_block), format!("{user}# after\r\n"));
         assert_eq!(strip_block(user), user);
     }

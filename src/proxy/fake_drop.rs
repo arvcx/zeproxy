@@ -15,9 +15,6 @@ use super::interceptor::{Interceptor, Verdict};
 const DIRT: u32 = 2;
 /// `net_id` of an `ItemChangeObject` that drops a new object.
 const NEW_OBJECT: i32 = -1;
-/// A player that does not exist, used to make fakes disappear without anyone
-/// getting them into their inventory.
-const NOBODY: i32 = 0x7fff_fff0;
 
 #[derive(Debug, Default)]
 pub struct FakeDrops {
@@ -40,7 +37,8 @@ impl FakeDrops {
         }
     }
 
-    fn add_fake(&mut self) -> Option<u32> {
+    /// Adds a fake object number; `None` when the world's numbering is unknown.
+    pub fn add_fake(&mut self) -> Option<u32> {
         let uid = self.next_uid?;
         self.next_uid = Some(uid + 1);
         self.fakes.push(uid);
@@ -49,6 +47,11 @@ impl FakeDrops {
 
     pub fn is_fake(&self, client_uid: u32) -> bool {
         self.fakes.binary_search(&client_uid).is_ok()
+    }
+
+    /// Client-side uids of our fakes, ascending.
+    pub fn fakes(&self) -> &[u32] {
+        &self.fakes
     }
 
     pub fn to_server(&self, client_uid: u32) -> u32 {
@@ -105,22 +108,21 @@ pub fn on_client_pickup(ic: &mut Interceptor, mut pkt: GameUpdatePacket) -> Verd
 
 // ── Command ──────────────────────────────────────────────────────────────────
 
+/// Removes every local object from the client (`/dlocal clear`, `/visual`).
+/// The numbers stay in the translation table, so real objects keep working.
+pub fn clear_locals(ic: &mut Interceptor) -> usize {
+    let fakes = ic.fake_drops.fakes.clone();
+    for uid in &fakes {
+        ic.emit(super::visual::gone(*uid));
+    }
+    fakes.len()
+}
+
 /// `/dlocal [amount]` drops fake Dirt in front of you; `/dlocal clear` removes them.
 pub fn dlocal(ic: &mut Interceptor, args: &[&str]) {
     if args.first() == Some(&"clear") {
-        let fakes = std::mem::take(&mut ic.fake_drops.fakes);
-        for uid in &fakes {
-            let gone = GameUpdatePacket {
-                packet_type: GamePacketType::ItemChangeObject,
-                net_id: NOBODY,
-                value: *uid,
-                ..Default::default()
-            };
-            ic.emit(Effect::ToClient(Message::Game(gone).encode()));
-        }
-        // The client's numbering stays ahead, so keep translating for the removed ones.
-        ic.fake_drops.fakes = fakes;
-        say(ic, "Local drops removed");
+        let removed = clear_locals(ic);
+        say(ic, format!("Local drops removed ({removed})"));
         return;
     }
     let amount = match args.first().map(|a| a.parse::<u32>()) {

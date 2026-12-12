@@ -82,13 +82,102 @@ pub fn account(ic: &mut Interceptor, _: &[&str]) {
     show(ic, d, "Close", "");
 }
 
+/// `/news`: reopen the ZephyrProxy Gazette instead of the game's own bulletin.
 pub fn news(ic: &mut Interceptor, _: &[&str]) {
-    match ic.features.news.clone() {
-        Some(markup) => {
-            let markup = ic.style_dialog(markup);
-            ic.emit(Effect::dialog(markup));
+    if ic.northgems_status.is_none() {
+        super::northgems::gazette(ic);
+    }
+    let markup = ic.style_dialog(gazette_markup(ic));
+    ic.emit(Effect::dialog(markup));
+}
+
+/// The dialog that replaces the original Growtopia Gazette. A compact
+/// dashboard: the session data from `/account` and `/ping`, the locks and
+/// inventory the player actually cares about, then the northgems.net
+/// moderators and player count used by `/mods` and `/online`. The Refresh
+/// button re-opens it with fresh data (handled in `commands::on_dialog`).
+pub fn gazette_markup(ic: &Interceptor) -> String {
+    let ping = match ic.link.server_rtt.or(ic.link.client_rtt) {
+        Some(rtt) => {
+            let ms = rtt.as_millis() as u32;
+            let colour = if ms < 120 {
+                "`2"
+            } else if ms <= 250 {
+                "`6"
+            } else {
+                "`4"
+            };
+            format!("{colour}●`` `w{ms} ms``")
         }
-        None => warn(ic, "no news yet (the server sends it when you log in)"),
+        None => "`s●`` `w-``".to_string(),
+    };
+    let name = ic
+        .session
+        .name
+        .clone()
+        .or_else(|| ic.session.raw_name.clone())
+        .unwrap_or_else(|| "-".to_string());
+
+    let (wl, dl, bgl) = (ic.inventory.count(WL), ic.inventory.count(DL), ic.inventory.count(BGL));
+    let worth = locks::total_wl(wl, dl, bgl);
+
+    let mut d = Dialog::new("gazette")
+        .title("ZephyrProxy Gazette", DEFAULT_ICON)
+        .small(&format!("Welcome back, `w{name}`` — everything Zephyr sees, at a glance"))
+        .spacer()
+        .heading("Session")
+        .field("Ping", &ping)
+        .field("World", ic.session.world.as_deref().unwrap_or("EXIT"))
+        .field("Level", &ic.session.level.map_or("-".into(), |v| v.to_string()))
+        .field("Gems", &ic.session.gems.map_or("-".into(), commas))
+        .field("Locks", &format!("`w{wl}`` WL · `w{dl}`` DL · `w{bgl}`` BGL (`2{worth} WL``)"))
+        .field("Inventory", &format!("{} items", ic.inventory.len()))
+        .field("Players here", &ic.session.players.len().to_string())
+        .spacer();
+
+    let (mod_heading, mods) = match &ic.northgems_status {
+        Some(status) if !status.mods.is_empty() => {
+            (format!("Moderators online · {}", status.mods.len()), status.mods.clone())
+        }
+        Some(_) => ("Moderators online".to_string(), vec!["No moderators reported".to_string()]),
+        None => ("Moderators online".to_string(), vec!["Checking northgems.net...".to_string()]),
+    };
+    d = d.heading(&mod_heading);
+    for line in &mods {
+        d = d.text(&format!("{}{line}``", mod_colour(line)));
+    }
+
+    let online = match &ic.northgems_status {
+        Some(status) if status.stale => format!("{} (stale)", commas(status.online)),
+        Some(status) => commas(status.online),
+        None => "checking...".to_string(),
+    };
+    d.spacer()
+        .field("Players online", &online)
+        .spacer()
+        .button("refresh", "`2Refresh``")
+        .button("commands", "Commands")
+        .build("Close", "")
+}
+
+/// `98336` -> `98,336`.
+fn commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A moderator row is green when they are online, dim otherwise.
+fn mod_colour(line: &str) -> &'static str {
+    match line.rsplit_once(" - ") {
+        Some((_, status)) if status.eq_ignore_ascii_case("online") => "`2",
+        _ => "`s",
     }
 }
 
@@ -310,10 +399,10 @@ pub fn rewrite_local_spawn(ic: &mut Interceptor, mut pkt: GameUpdatePacket, mut 
 
 /// `/nick <name>`; plain `/nick` puts your real name back.
 pub fn nick(ic: &mut Interceptor, args: &[&str]) {
-    let Some(net_id) = ic.session.net_id else {
+    if ic.session.net_id.is_none() {
         warn(ic, "enter a world first");
         return;
-    };
+    }
     let (name, message) = if args.is_empty() {
         let Some(original) = ic.session.raw_name.clone() else {
             warn(ic, "original name not known yet, re-enter the world");
@@ -325,8 +414,34 @@ pub fn nick(ic: &mut Interceptor, args: &[&str]) {
         let message = format!("name shown as `w{name}`` (only on your screen, {}nick to undo)", ic.cfg.command.prefix);
         (name, message)
     };
-    ic.emit(Effect::client_call(net_id, vec![Variant::String("OnNameChanged".into()), Variant::String(name)]));
+    super::name_ping::apply(ic, name);
     say(ic, message);
+}
+
+/// `/zep`: the signature look. Every colour code needs its own leading
+/// backtick (`` `3Z`4e ``), otherwise the digit is drawn as plain text.
+/// Stored as the name base, so the ping suffix is kept.
+const ZEPHYR_NAME: &str = "`3Z`4e`6p`9h`2y`er``";
+
+/// `/zep`: colourful Zephyr name and Japanese flag, both local only.
+pub fn zephyr(ic: &mut Interceptor, _: &[&str]) {
+    if ic.session.net_id.is_none() {
+        warn(ic, "enter a world first");
+        return;
+    }
+    super::name_ping::apply(ic, ZEPHYR_NAME.to_string());
+    ic.features.country = Some("jp".into());
+    if let Some(state) = ic.features.last_country_state.clone() {
+        let net_id = ic.session.net_id.unwrap_or(-1);
+        ic.emit(Effect::client_call(
+            net_id,
+            vec![Variant::String("OnCountryState".into()), Variant::String(with_country(&state, "jp"))],
+        ));
+    }
+    say(ic, format!(
+        "`wZephyr`` mode: {ZEPHYR_NAME} flag `6jp`` (only you see it; {}nick / {}country off to undo)",
+        ic.cfg.command.prefix, ic.cfg.command.prefix
+    ));
 }
 
 /// `/skin <code>`; plain `/skin` puts your real skin colour back.
@@ -665,6 +780,17 @@ mod tests {
     }
 
     #[test]
+    fn gazette_helpers_format_numbers_and_mods() {
+        assert_eq!(commas(0), "0");
+        assert_eq!(commas(42), "42");
+        assert_eq!(commas(98336), "98,336");
+        assert_eq!(commas(1_234_567), "1,234,567");
+        assert_eq!(mod_colour("windyplay - Online"), "`2");
+        assert_eq!(mod_colour("windyplay - Offline"), "`s");
+        assert_eq!(mod_colour("No moderators reported"), "`s");
+    }
+
+    #[test]
     fn country_override_rewrites_spawn() {
         let mut ic = ic();
         ic.features.country = Some("tr".into());
@@ -685,7 +811,7 @@ mod tests {
         let mut ic = ic();
         let ret = encode_text(
             MessageType::GenericText,
-            "action|dialog_return\ndialog_name|gtproxy_spam\ntext1|hello\ntext2|\ninterval|1\nrainbow|0\nbuttonClicked|start\n",
+            "action|dialog_return\ndialog_name|zephyr_spam\ntext1|hello\ntext2|\ninterval|1\nrainbow|0\nbuttonClicked|start\n",
         );
         assert_eq!(ic.handle(Direction::ToServer, &ret), Verdict::Drop);
         assert!(ic.features.spam.running);
@@ -756,6 +882,26 @@ mod tests {
     fn country_state() {
         assert_eq!(with_country("us|showGuild|doctor", "tr"), "tr|showGuild|doctor");
         assert_eq!(with_country("us", "tr"), "tr");
+    }
+
+    #[test]
+    fn zep_sets_colourful_name_and_japanese_flag() {
+        let mut ic = ic();
+        spawn(&mut ic, 1, "Me", true);
+        ic.features.last_country_state = Some("us|showGuild|doctor".into());
+        ic.link.server_rtt = Some(Duration::from_millis(200));
+        assert_eq!(input(&mut ic, "/zep"), Verdict::Drop);
+        let calls = client_calls(ic.take_effects());
+        assert_eq!(ic.features.country.as_deref(), Some("jp"));
+        assert!(
+            calls.iter().any(|(f, v)| f == "OnNameChanged"
+                && v.as_str() == Some("`3Z`4e`6p`9h`2y`er`` `6[200]``")),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().any(|(f, v)| f == "OnCountryState" && v.as_str() == Some("jp|showGuild|doctor")),
+            "{calls:?}"
+        );
     }
 
     #[test]

@@ -105,11 +105,19 @@ pub struct Features {
     pub hide_clothes: bool,
     /// `/hidename`: lowercase names whose name tag is blanked.
     pub hidden_names: BTreeSet<String>,
+    /// `/hide`: every other player is shown as Zephyr.
+    pub hide_all_names: bool,
+    /// `/ghost`: reveal players the server marked `invis`.
+    pub ghost: bool,
     pub auto_pull: NameList,
     pub auto_ban: NameList,
     /// `/banwords`: lowercase words; whoever says one gets banned.
     pub ban_words: NameList,
     pub last_pulled: Option<String>,
+    /// `/automsg`: text whispered to a player when they enter your world (`None` = off).
+    pub auto_msg: Option<String>,
+    /// Last time the greeting was sent; avoids a burst on world entry.
+    pub auto_msg_at: Option<Instant>,
     /// `/me`: every chat line is sent as `/me <line>`.
     pub me: bool,
     pub formalize: bool,
@@ -119,6 +127,8 @@ pub struct Features {
     /// Warn when proxy <-> server ping is above this.
     pub ping_alert_ms: Option<u32>,
     pub last_ping_alert: Option<Instant>,
+    /// Show the current ping next to our own name in game.
+    pub name_ping: bool,
     /// `/minimal`: proxy chat messages are not shown (warnings still are).
     pub minimal: bool,
     /// `/hidelevel`: drop the game's "You need to be Level ..." bubbles.

@@ -68,6 +68,20 @@ fn replaced_text(v: Verdict) -> String {
     }
 }
 
+/// The OnSpawn text of a replaced packet.
+fn spawn_text(v: Verdict) -> String {
+    let Verdict::Replace(b) = v else { panic!("not replaced: {v:?}") };
+    let Message::Game(p) = Message::decode(&b).unwrap() else { panic!() };
+    VariantList::parse(&p.extra).unwrap().get(1).and_then(Variant::as_str).unwrap().to_string()
+}
+
+fn spawn_pkt(net_id: i32, extra: &str) -> Vec<Variant> {
+    vec![
+        Variant::String("OnSpawn".into()),
+        Variant::String(format!("spawn|avatar\nnetID|{net_id}\nname|`wP{net_id}``\ncountry|us\n{extra}")),
+    ]
+}
+
 #[test]
 fn auto_pull_and_ban_on_join() {
     let mut ic = ic();
@@ -83,6 +97,53 @@ fn auto_pull_and_ban_on_join() {
     // /lp repeats the last pull.
     input(&mut ic, "/lp");
     assert_eq!(chats(ic.take_effects()), vec!["/pull Bob"]);
+}
+
+#[test]
+fn ghost_reveals_invisible_players() {
+    let mut ic = ic();
+    spawn(&mut ic, 1, "Me", true);
+
+    // Off: an `invis|1` spawn passes through untouched.
+    let v = call(&mut ic, -1, spawn_pkt(9, "invis|1\n"));
+    assert!(matches!(v, Verdict::Forward));
+
+    input(&mut ic, "/ghost");
+    ic.take_effects();
+
+    // On: the marker is cleared so the avatar renders.
+    let v = call(&mut ic, -1, spawn_pkt(9, "invis|1\n"));
+    let text = spawn_text(v);
+    assert!(text.contains("invis|0"), "{text}");
+    assert!(!text.contains("invis|1"), "{text}");
+
+    // A normally visible spawn is left alone.
+    let v = call(&mut ic, -1, spawn_pkt(10, "mstate|0\n"));
+    assert!(matches!(v, Verdict::Forward));
+
+    // Our own spawn is never rewritten by /ghost (only the local branch runs).
+    let v = call(&mut ic, -1, spawn_pkt(-1, "type|local\ninvis|1\n"));
+    if let Verdict::Replace(b) = v {
+        let Message::Game(p) = Message::decode(&b).unwrap() else { panic!() };
+        let vl = VariantList::parse(&p.extra).unwrap();
+        let text = vl.get(1).and_then(Variant::as_str).unwrap();
+        assert!(text.contains("invis|1"), "local spawn was rewritten: {text}");
+    }
+}
+
+#[test]
+fn auto_msg_whispers_joiner_and_throttles() {
+    let mut ic = ic();
+    input(&mut ic, "/automsg Welcome to my world");
+    ic.take_effects();
+    spawn(&mut ic, 5, "Bob", false);
+    spawn(&mut ic, 6, "Ann", false); // inside the cooldown: no second whisper
+    assert_eq!(chats(ic.take_effects()), vec!["/msg Bob Welcome to my world"]);
+
+    input(&mut ic, "/automsg off");
+    ic.take_effects();
+    spawn(&mut ic, 7, "Eve", false);
+    assert!(chats(ic.take_effects()).is_empty());
 }
 
 #[test]
@@ -134,6 +195,49 @@ fn hidden_names_and_clothes() {
 }
 
 #[test]
+fn hide_renames_everyone_but_us() {
+    let mut ic = ic();
+    spawn(&mut ic, 1, "Me", true);
+    spawn(&mut ic, 5, "Bob", false);
+    spawn(&mut ic, 6, "Alice", false);
+
+    // /zep first: our own colourful name must survive /hide.
+    input(&mut ic, "/zep");
+    ic.take_effects();
+    assert_eq!(input(&mut ic, "/hide"), Verdict::Drop);
+    let name_calls = |ic: &mut Interceptor| {
+        ic.take_effects()
+            .into_iter()
+            .filter_map(|e| {
+                let Effect::ToClient(b) = e else { return None };
+                let Message::Game(p) = Message::decode(&b)? else { return None };
+                let vl = VariantList::parse(&p.extra)?;
+                if vl.function()? != "OnNameChanged" {
+                    return None;
+                }
+                Some((p.net_id, vl.get(1)?.as_str()?.to_string()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let sent = name_calls(&mut ic);
+    assert_eq!(sent, vec![(5, "Zephyr".into()), (6, "Zephyr".into())], "{sent:?}");
+
+    // Players entering later get the same name; stored data stays real.
+    let out = replaced_text(spawn(&mut ic, 7, "Carol", false));
+    assert!(out.contains("name|Zephyr\\n"), "{out}");
+    assert_eq!(ic.session.players.get(&7).map(String::as_str), Some("Carol"));
+
+    // Undo puts the real names back.
+    assert_eq!(input(&mut ic, "/hide off"), Verdict::Drop);
+    let sent = name_calls(&mut ic);
+    assert_eq!(
+        sent,
+        vec![(5, "`wBob``".into()), (6, "`wAlice``".into()), (7, "`wCarol``".into())],
+        "{sent:?}"
+    );
+}
+
+#[test]
 fn me_and_formalize_rewrite_chat() {
     let mut ic = ic();
     input(&mut ic, "/me");
@@ -168,7 +272,7 @@ fn saved_worlds_warp_with_door() {
 
 #[test]
 fn settings_file_roundtrip() {
-    let dir = std::env::temp_dir().join(format!("gtproxy-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("zephyr-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("settings.json");
 
@@ -271,4 +375,19 @@ fn local_dirt_drop_keeps_real_pickups_working() {
     let Verdict::Replace(b) = ic.handle(Direction::ToClient, &Message::Game(collected).encode()) else { panic!() };
     let Some(Message::Game(p)) = Message::decode(&b) else { panic!() };
     assert_eq!(p.value, 11);
+}
+
+#[test]
+fn console_commands_take_the_prefix_or_not() {
+    // The console sends the line exactly as typed; in-game the prefix is
+    // already gone. Both must find the command.
+    let mut plain = ic();
+    assert!(super::commands::run(&mut plain, "socks status"));
+    let mut slashed = ic();
+    assert!(super::commands::run(&mut slashed, "/socks status"));
+    let mut spaced = ic();
+    assert!(super::commands::run(&mut spaced, "  /ab on  "));
+    assert!(spaced.autobuy.enabled);
+    let mut unknown = ic();
+    assert!(!super::commands::run(&mut unknown, "/definitely-not-a-command"));
 }

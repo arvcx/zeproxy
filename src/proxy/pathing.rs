@@ -40,7 +40,22 @@ pub fn pvend(ic: &mut Interceptor, args: &[&str]) {
     if q.is_empty() {
         return usage(ic, "pvend <item name>");
     }
-    let Some(map) = ic.world.as_ref() else { return warn(ic, "Enter a world first") };
+    walk_to_vend(ic, Some(&q), None);
+}
+
+/// Walks to the cheapest reachable vending machine in this world selling
+/// `item_id` or matching the lowercase name `query` (exactly one is `Some`).
+/// Returns `false` when there is none or none is reachable (and warns).
+pub(super) fn walk_to_vend(ic: &mut Interceptor, query: Option<&str>, item_id: Option<u32>) -> bool {
+    let Some(map) = ic.world.as_ref() else {
+        warn(ic, "Enter a world first");
+        return false;
+    };
+    let matches = |item: u32| match (item_id, query) {
+        (Some(id), _) => item == id,
+        (None, Some(q)) => ic.items.name(item).to_lowercase().contains(q),
+        (None, None) => false,
+    };
     let mut vends: Vec<((i32, i32), u32, i32)> = map
         .tiles
         .iter()
@@ -49,31 +64,38 @@ pub fn pvend(ic: &mut Interceptor, args: &[&str]) {
             Special::Vend { item, price } if item != 0 && price != 0 => Some((map.xy(i), item, price)),
             _ => None,
         })
-        .filter(|(_, item, _)| ic.items.name(*item).to_lowercase().contains(&q))
+        .filter(|(_, item, _)| matches(*item))
         .collect();
     // WL per item: 5 WL each is dearer than 20 per WL.
     let cost = |p: i32| if p > 0 { p as f64 } else { 1.0 / -(p as f64) };
     vends.sort_by(|a, b| cost(a.2).partial_cmp(&cost(b.2)).unwrap_or(std::cmp::Ordering::Equal));
     if vends.is_empty() {
-        let known = !ic.vends.search(&q, |id| ic.items.name(id)).is_empty();
-        let hint = if known { format!(", try {}vendfind {q}", ic.cfg.command.prefix) } else { String::new() };
-        return warn(ic, format!("No vend sells \"{q}\" in this world{hint}"));
+        let what = item_id.map_or_else(
+            || query.map_or_else(String::new, |q| format!("\"{q}\"")),
+            |id| format!("\"{}\"", ic.items.name(id)),
+        );
+        let hint = query
+            .filter(|q| !ic.vends.search(q, |id| ic.items.name(id)).is_empty())
+            .map_or_else(String::new, |q| format!(", try {}vendfind {q}", ic.cfg.command.prefix));
+        warn(ic, format!("No vend sells {what} in this world{hint}"));
+        return false;
     }
-    let Some((start, net_id)) = walk_start(ic) else { return };
+    let Some((start, net_id)) = walk_start(ic) else { return false };
     // Cheapest one we can get to.
     for (at, item, price) in vends {
         if let Some(path) = stand_at(ic, start, at) {
             let price = if price > 0 { format!("{price} WL each") } else { format!("{} per WL", -price) };
-            let done = format!("At the cheapest `w{}`` vend: `2{price}`` `s({}, {})``", ic.items.name(item), at.0, at.1);
+            let done = format!("At a `w{}`` vend: `2{price}`` `s({}, {})``", ic.items.name(item), at.0, at.1);
             if path.is_empty() {
                 say(ic, done);
             } else {
                 go_along(ic, start, net_id, path, done);
             }
-            return;
+            return true;
         }
     }
     warn(ic, "Can't reach any vend that sells it");
+    false
 }
 
 // ── /pfind ───────────────────────────────────────────────────────────────────

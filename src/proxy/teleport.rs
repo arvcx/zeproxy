@@ -1,17 +1,28 @@
-//! Ctrl+click teleport.
+//! Click teleport.
 //!
-//! - The server tells the client its build/punch range in `SetCharacterState`
-//!   (`jump_count` / `animation_type`, each `126 + range`). While Ctrl is
-//!   held we show the client a bigger range, so every tile on screen becomes
-//!   clickable; when Ctrl is released the real range is restored.
-//! - A click sends `TileChangeRequest` (on a block) and/or a `State` with the
-//!   `PUNCH`/`PLACE` flag carrying the tile in `int_x/int_y`.
-//! - Ctrl held: the click is swallowed and we walk there along a path of
-//!   passable tiles, one `State` packet per tile, then move the client with
-//!   `OnSetPos`. Ctrl not held: clicks beyond the real range are dropped so
-//!   the server never sees an impossible reach.
+//! The tile under the cursor comes straight from the game: every click packet
+//! carries the clicked tile in `int_x`/`int_y`. No screen geometry, DPI maths,
+//! zoom lock or synthetic click is involved, so the target is always the tile
+//! the game itself put under the cursor.
+//!
+//! Clicks inside the real build range are never delayed: a right-click there
+//! is forwarded unchanged, so placing blocks works exactly like the vanilla
+//! game. Hold the key bound with `/tp key` (default `Ctrl`) and click to walk to
+//! any tile. This works with either mouse button, so a fist punch (no block
+//! in hand) can teleport too. Out-of-range clicks without the key are dropped,
+//! since the server would reject them anyway.
+//!
+//! The client only sends a click for tiles inside the range from
+//! `SetCharacterState` (5 tiles by default), so while teleport mode is on we
+//! show the client an enlarged range. That packet is server -> client only; the
+//! server still knows the real range and never receives the original click.
+//!
+//! A walk sends one `State` packet per tile, then moves the client with
+//! `OnSetPos`. Clicks during the walk are swallowed, and a cooldown after each
+//! walk stops spam that could get the account banned.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use crate::items::ItemNames;
@@ -24,13 +35,184 @@ use super::interceptor::{Interceptor, Verdict};
 use super::world::{FLIPPED_X, IS_ON, Special, WorldMap};
 
 const RANGE_BASE: u8 = 126;
-/// Range shown to the client while teleport mode is on.
+/// Range shown to the client while teleport mode is on. The client then sends
+/// clicks for far tiles, which the bound key turns into a walk.
 const EXTENDED_RANGE: u8 = 60;
-/// The two packets of one click arrive within a few ms; ignore the second.
+/// One physical click can send a `State` and a `TileChangeRequest`; ignore the
+/// companion packet so it does not start a second walk.
 const CLICK_DEDUP: Duration = Duration::from_millis(300);
-const DEFAULT_STEP: Duration = Duration::from_millis(40);
-/// Paths longer than this are refused (huge worlds, very long detours).
-const MAX_PATH: usize = 600;
+const PX_PER_TILE: f32 = 32.0;
+/// One tile per step. 140 ms is about 7 tiles/s, below the game's own walk
+/// speed, so the server sees a plausible walk instead of a teleport. The whole
+/// 1-500 ms range is allowed: faster is snappier, slower looks more human.
+const DEFAULT_STEP: Duration = Duration::from_millis(140);
+const MIN_STEP_MS: u64 = 1;
+const MAX_STEP_MS: u64 = 500;
+/// After a walk, refuse another teleport for this long.
+const COOLDOWN: Duration = Duration::from_secs(3);
+/// Do not repeat the cooldown warning more often than this.
+const WARN_EVERY: Duration = Duration::from_secs(1);
+/// Paths longer than this are refused. A full 100x60 world has 6000 tiles, so
+/// leave room for long detours across the whole world.
+const MAX_PATH: usize = 8000;
+
+/// Key (or key combination) that turns a click into a teleport.
+/// `key: None` means a modifier alone, e.g. `Ctrl`, which is the default.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hotkey {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+    pub key: Option<String>,
+}
+
+impl Default for Hotkey {
+    fn default() -> Self {
+        Self { ctrl: true, alt: false, shift: false, win: false, key: None }
+    }
+}
+
+impl Hotkey {
+    /// Parses `Ctrl`, `T`, `Ctrl+Shift+T`, `F1`, `Mouse4`, etc. Unknown keys are refused.
+    pub fn parse(s: &str) -> Option<Self> {
+        let mut h = Self { ctrl: false, alt: false, shift: false, win: false, key: None };
+        for part in s.split('+') {
+            let p = part.trim();
+            if p.is_empty() {
+                return None;
+            }
+            match p.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => h.ctrl = true,
+                "alt" => h.alt = true,
+                "shift" => h.shift = true,
+                "win" | "super" | "meta" => h.win = true,
+                _ => {
+                    if h.key.is_some() {
+                        return None;
+                    }
+                    h.key = Some(canonical_key(p)?);
+                }
+            }
+        }
+        Some(h)
+    }
+
+    fn vk(&self) -> Option<i32> {
+        let k = self.key.as_deref()?;
+        Some(match k {
+            "Mouse4" => 0x05,
+            "Mouse5" => 0x06,
+            "Space" => 0x20,
+            "Enter" => 0x0D,
+            "Tab" => 0x09,
+            "Escape" => 0x1B,
+            "Backspace" => 0x08,
+            "Delete" => 0x2E,
+            "Insert" => 0x2D,
+            "Home" => 0x24,
+            "End" => 0x23,
+            "PageUp" => 0x21,
+            "PageDown" => 0x22,
+            "Up" => 0x26,
+            "Down" => 0x28,
+            "Left" => 0x25,
+            "Right" => 0x27,
+            "Plus" => 0xBB,
+            "Minus" => 0xBD,
+            _ if k.len() == 1 => {
+                let b = k.as_bytes()[0];
+                if b.is_ascii_uppercase() {
+                    0x41 + (b - b'A') as i32
+                } else if b.is_ascii_digit() {
+                    0x30 + (b - b'0') as i32
+                } else {
+                    return None;
+                }
+            }
+            _ if k.starts_with('F') => {
+                let n = k[1..].parse::<i32>().ok()?;
+                (1..=12).contains(&n).then_some(0x70 + n - 1)?
+            }
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for Hotkey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = Vec::new();
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        if self.win {
+            parts.push("Win");
+        }
+        if let Some(k) = &self.key {
+            parts.push(k);
+        }
+        write!(f, "{}", parts.join("+"))
+    }
+}
+
+fn canonical_key(s: &str) -> Option<String> {
+    let lower = s.to_ascii_lowercase();
+    if lower.len() == 1 {
+        let b = lower.as_bytes()[0];
+        return (b.is_ascii_lowercase() || b.is_ascii_digit()).then(|| (b as char).to_ascii_uppercase().to_string());
+    }
+    let named = [
+        ("f1", "F1"), ("f2", "F2"), ("f3", "F3"), ("f4", "F4"), ("f5", "F5"), ("f6", "F6"), ("f7", "F7"), ("f8", "F8"),
+        ("f9", "F9"), ("f10", "F10"), ("f11", "F11"), ("f12", "F12"), ("space", "Space"), ("enter", "Enter"),
+        ("tab", "Tab"), ("esc", "Escape"), ("escape", "Escape"), ("backspace", "Backspace"), ("delete", "Delete"),
+        ("insert", "Insert"), ("home", "Home"), ("end", "End"), ("pageup", "PageUp"), ("pagedown", "PageDown"),
+        ("up", "Up"), ("down", "Down"), ("left", "Left"), ("right", "Right"), ("plus", "Plus"), ("minus", "Minus"),
+        ("mouse4", "Mouse4"), ("mb4", "Mouse4"), ("back", "Mouse4"), ("side1", "Mouse4"),
+        ("mouse5", "Mouse5"), ("mb5", "Mouse5"), ("forward", "Mouse5"), ("side2", "Mouse5"),
+    ];
+    named.iter().find(|(alias, _)| *alias == lower).map(|(_, key)| (*key).to_string())
+}
+
+#[cfg(windows)]
+fn key_state(vk: i32) -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+    }
+    // SAFETY: plain Win32 call without pointers.
+    unsafe { GetAsyncKeyState(vk) as u16 & 0x8000 != 0 }
+}
+
+#[cfg(not(windows))]
+fn key_state(_: i32) -> bool {
+    false
+}
+
+/// Replaceable in tests so the flow can be checked without real keys.
+fn hotkey_down(h: &Hotkey) -> bool {
+    if h.ctrl && !key_state(0x11) {
+        return false;
+    }
+    if h.alt && !key_state(0x12) {
+        return false;
+    }
+    if h.shift && !key_state(0x10) {
+        return false;
+    }
+    if h.win && !(key_state(0x5B) || key_state(0x5C)) {
+        return false;
+    }
+    match h.key.as_deref() {
+        None => true,
+        Some(_) => h.vk().is_some_and(key_state),
+    }
+}
 
 pub struct Teleport {
     pub enabled: bool,
@@ -38,15 +220,24 @@ pub struct Teleport {
     /// Ranges the server really allows, from the last `SetCharacterState`.
     pub build_range: Option<u8>,
     pub punch_range: Option<u8>,
-    /// Last `SetCharacterState` for us, as received, to re-send when toggling.
+    /// Last real `SetCharacterState` for us, kept to restore the range later.
     last_state: Option<GameUpdatePacket>,
+    /// Whether the client currently sees the enlarged range.
+    shown_extended: bool,
     /// While walking a path the client's own movement must not reach the server.
     pub busy_until: Option<Instant>,
+    /// No new teleport until this instant.
+    pub cooldown_until: Option<Instant>,
+    /// Last cooldown warning, so a spam click does not flood the screen.
+    warned_at: Option<Instant>,
+    /// Last teleport trigger, so the companion packet of one click is ignored.
     last_click: Option<(i32, i32, Instant)>,
-    /// Whether the client currently has the enlarged range.
-    shown_extended: bool,
-    /// Reads the Ctrl key; replaceable in tests.
-    pub ctrl: fn() -> bool,
+    /// Clock; replaceable so the flow can be tested without sleeping.
+    pub now: fn() -> Instant,
+    /// Key combination that turns a click into a teleport.
+    pub hotkey: Hotkey,
+    /// Replaceable in tests, so no real keyboard is needed.
+    pub hotkey_read: fn(&Hotkey) -> bool,
 }
 
 impl Default for Teleport {
@@ -57,28 +248,21 @@ impl Default for Teleport {
             build_range: None,
             punch_range: None,
             last_state: None,
-            busy_until: None,
-            last_click: None,
             shown_extended: false,
-            ctrl: ctrl_down,
+            busy_until: None,
+            cooldown_until: None,
+            warned_at: None,
+            last_click: None,
+            now: Instant::now,
+            hotkey: Hotkey::default(),
+            hotkey_read: hotkey_down,
         }
     }
 }
 
-#[cfg(windows)]
-fn ctrl_down() -> bool {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetAsyncKeyState(key: i32) -> i16;
-    }
-    const VK_CONTROL: i32 = 0x11;
-    // SAFETY: plain Win32 call without pointers.
-    unsafe { GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000 != 0 }
-}
-
-#[cfg(not(windows))]
-fn ctrl_down() -> bool {
-    false
+/// The interceptor's clock (replaceable in tests).
+fn now(ic: &Interceptor) -> Instant {
+    (ic.teleport.now)()
 }
 
 // ── Passability and paths ────────────────────────────────────────────────────
@@ -154,12 +338,13 @@ pub fn find_path(
 
 /// Tile under a pixel position from `State` / `OnSetPos`.
 pub fn tile_of(pos: (f32, f32)) -> (i32, i32) {
-    (((pos.0 + 10.0) / 32.0).floor() as i32, ((pos.1 + 15.0) / 32.0).floor() as i32)
+    (((pos.0 + 10.0) / PX_PER_TILE).floor() as i32, ((pos.1 + 15.0) / PX_PER_TILE).floor() as i32)
 }
 
 // ── Packet hooks ─────────────────────────────────────────────────────────────
 
-/// Our own `SetCharacterState`: remember the real range, show the client a bigger one.
+/// Our own `SetCharacterState`: remember the real range the server allows, then
+/// show the client an enlarged range while teleport mode is on.
 pub fn on_character_state(ic: &mut Interceptor, pkt: GameUpdatePacket) -> Verdict {
     // On world entry this can come before our OnSpawn, when our netID is not known yet.
     if ic.session.net_id.is_some_and(|me| me != pkt.net_id) {
@@ -173,17 +358,31 @@ pub fn on_character_state(ic: &mut Interceptor, pkt: GameUpdatePacket) -> Verdic
         ic.teleport.punch_range
     );
     ic.teleport.last_state = Some(pkt.clone());
-    let extend = ic.teleport.enabled && (ic.teleport.ctrl)();
-    ic.teleport.shown_extended = extend;
-    if !extend {
+    let extend = ic.teleport.enabled;
+    // Before OnSpawn the netID is unknown, so keep the real packet for now and
+    // let `tick` send the enlarged one once we know the packet is ours.
+    if !extend || ic.session.net_id.is_none() {
+        ic.teleport.shown_extended = false;
         return Verdict::Forward;
     }
+    ic.teleport.shown_extended = true;
     Verdict::Replace(Message::Game(extended(pkt)).encode())
 }
 
-/// Called every bridge loop: enlarge the range while Ctrl is held, restore it after.
+/// Called every bridge loop: keep the range shown to the client in sync with
+/// teleport mode, including world entry where `OnSpawn` arrives late.
 pub fn tick(ic: &mut Interceptor) {
-    let want = ic.teleport.enabled && (ic.teleport.ctrl)();
+    let Some(me) = ic.session.net_id else { return };
+    let Some(state) = ic.teleport.last_state.clone() else { return };
+    if state.net_id != me {
+        // The stored packet belonged to the previous world or another avatar.
+        ic.teleport.last_state = None;
+        ic.teleport.build_range = None;
+        ic.teleport.punch_range = None;
+        ic.teleport.shown_extended = false;
+        return;
+    }
+    let want = ic.teleport.enabled;
     if want != ic.teleport.shown_extended {
         show_range(ic, want);
     }
@@ -191,48 +390,99 @@ pub fn tick(ic: &mut Interceptor) {
 
 /// Sends the client our last `SetCharacterState`, enlarged or as received.
 fn show_range(ic: &mut Interceptor, extend: bool) {
+    if ic.teleport.shown_extended == extend {
+        return;
+    }
+    let Some(me) = ic.session.net_id else { return };
     let Some(state) = ic.teleport.last_state.clone() else { return };
-    ic.teleport.shown_extended = extend;
+    if state.net_id != me {
+        return;
+    }
     let pkt = if extend { extended(state) } else { state };
+    ic.teleport.shown_extended = extend;
     ic.emit(Effect::ToClient(Message::Game(pkt).encode()));
 }
 
 fn extended(mut pkt: GameUpdatePacket) -> GameUpdatePacket {
-    pkt.jump_count = RANGE_BASE + EXTENDED_RANGE;
-    pkt.animation_type = RANGE_BASE + EXTENDED_RANGE;
+    pkt.jump_count = RANGE_BASE.saturating_add(EXTENDED_RANGE);
+    pkt.animation_type = RANGE_BASE.saturating_add(EXTENDED_RANGE);
     pkt
 }
 
+fn cooldown_left(ic: &Interceptor, now: Instant) -> Option<Duration> {
+    let until = ic.teleport.cooldown_until?;
+    (now < until).then(|| until - now)
+}
+
+fn warn_cooldown(ic: &mut Interceptor, left: Duration) {
+    let now = now(ic);
+    if ic.teleport.warned_at.is_some_and(|t| now.checked_duration_since(t).is_some_and(|d| d < WARN_EVERY)) {
+        return;
+    }
+    ic.teleport.warned_at = Some(now);
+    warn(ic, format!("teleport cooldown: {:.1}s left", left.as_secs_f32()));
+}
+
 /// A click from the client (`TileChangeRequest`, or `State` with PUNCH/PLACE).
+/// A physical click can send both packets; the companion packet is ignored.
+///
+/// - Bound key held: walk to the clicked tile, near or far.
+/// - Otherwise in range: forward untouched and immediately, so place/punch
+///   behaves exactly like the vanilla game.
+/// - Otherwise out of range: drop, since the server would reject it.
 pub fn on_click(ic: &mut Interceptor, x: i32, y: i32, place: bool) -> Verdict {
-    if !ic.teleport.enabled {
+    if !ic.teleport.enabled || x < 0 || y < 0 {
         return Verdict::Forward;
     }
-    let now = Instant::now();
-    let repeat = ic.teleport.last_click.is_some_and(|(cx, cy, t)| (cx, cy) == (x, y) && now < t + CLICK_DEDUP);
-    if (ic.teleport.ctrl)() {
-        if !repeat {
-            ic.teleport.last_click = Some((x, y, now));
-            teleport_to(ic, (x, y));
-        }
+    let now = now(ic);
+    if ic.teleport.busy_until.is_some_and(|t| now < t) {
         return Verdict::Drop;
     }
-    // Normal click: only what the server would accept anyway.
-    let range = if place { ic.teleport.build_range } else { ic.teleport.punch_range };
-    let (Some(range), Some(pos)) = (range, ic.session.pos) else { return Verdict::Forward };
+    // The companion packet of a click that already started a teleport must be
+    // dropped even after `teleport_to` moved `session.pos` to the destination.
+    if is_repeat_click(ic, x, y, now) {
+        return Verdict::Drop;
+    }
+    if (ic.teleport.hotkey_read)(&ic.teleport.hotkey) {
+        mark_click(ic, x, y, now);
+        tracing::info!("teleport to the {}-clicked tile ({x},{y})", ic.teleport.hotkey);
+        teleport_to(ic, (x, y));
+        return Verdict::Drop;
+    }
+    // A normal place/punch inside the real range is never delayed.
+    if in_reach(ic, x, y, place) != Some(false) {
+        return Verdict::Forward;
+    }
+    // The server would reject this reach; the bound key is the way to go there.
+    Verdict::Drop
+}
+
+/// Whether this is the second packet of a click that already teleported.
+fn is_repeat_click(ic: &Interceptor, x: i32, y: i32, now: Instant) -> bool {
+    ic.teleport
+        .last_click
+        .is_some_and(|(cx, cy, t)| (cx, cy) == (x, y) && now < t + CLICK_DEDUP)
+}
+
+fn mark_click(ic: &mut Interceptor, x: i32, y: i32, now: Instant) {
+    ic.teleport.last_click = Some((x, y, now));
+}
+
+/// Whether a click is inside the range the server accepts. `None` when the
+/// range or our position is still unknown; those clicks are forwarded so
+/// normal building never breaks.
+fn in_reach(ic: &Interceptor, x: i32, y: i32, place: bool) -> Option<bool> {
+    let range = if place { ic.teleport.build_range } else { ic.teleport.punch_range }?;
+    let pos = ic.session.pos?;
     let (px, py) = tile_of(pos);
     let reach = (x - px).abs().max((y - py).abs());
-    if reach > range as i32 + 1 {
-        tracing::debug!("dropped out-of-range click at ({x},{y}), reach {reach} > {range}");
-        return Verdict::Drop;
-    }
-    Verdict::Forward
+    Some(reach <= range as i32 + 1)
 }
 
 /// The client's own movement while we are walking a path would undo it.
 pub fn hold_client_movement(ic: &mut Interceptor) -> bool {
     match ic.teleport.busy_until {
-        Some(t) if Instant::now() < t => true,
+        Some(t) if now(ic) < t => true,
         Some(_) => {
             ic.teleport.busy_until = None;
             false
@@ -242,6 +492,15 @@ pub fn hold_client_movement(ic: &mut Interceptor) -> bool {
 }
 
 pub fn teleport_to(ic: &mut Interceptor, target: (i32, i32)) {
+    let now = now(ic);
+    if ic.teleport.busy_until.is_some_and(|t| now < t) {
+        warn(ic, "already teleporting");
+        return;
+    }
+    if let Some(left) = cooldown_left(ic, now) {
+        warn_cooldown(ic, left);
+        return;
+    }
     let Some((start, net_id)) = walk_start(ic) else { return };
     let user_id = ic.session.user_id.unwrap_or(0) as u32;
     let Some(map) = ic.world.as_ref() else { return };
@@ -253,10 +512,15 @@ pub fn teleport_to(ic: &mut Interceptor, target: (i32, i32)) {
         return;
     }
     let total = walk(ic, start, &path, net_id);
-    ic.emit(
-        Effect::console(format!("`9[proxy]`` Teleported to `w({}, {})`` ({} tiles)", target.0, target.1, path.len()))
-            .later(total),
-    );
+    ic.emit(Effect::overlay(format!("Teleported ({} tiles) {}s", path.len(), seconds(total))).later(total));
+}
+
+/// Seconds with a decimal comma, e.g. `0,2s`, without trailing zeroes.
+fn seconds(d: Duration) -> String {
+    let raw = format!("{:.2}", d.as_secs_f64());
+    let raw = raw.trim_end_matches('0').trim_end_matches('.');
+    let raw = if raw.contains('.') { raw.to_string() } else { format!("{raw},0") };
+    raw.replace('.', ",")
 }
 
 /// Where a walk starts and our netID; warns and returns `None` when unknown.
@@ -304,39 +568,54 @@ pub fn walk_facing(ic: &mut Interceptor, start: (i32, i32), path: &[(i32, i32)],
         Effect::client_call(net_id, vec![Variant::String("OnSetPos".into()), Variant::Vec2(end.0, end.1)]).later(total),
     );
     ic.session.pos = Some(end);
-    ic.teleport.busy_until = Some(Instant::now() + total + Duration::from_millis(250));
+    let now = now(ic);
+    ic.teleport.busy_until = Some(now + total + Duration::from_millis(250));
+    // Spam clicking would send a burst of walks the server can flag; one
+    // teleport every few seconds is far below anything a human can do.
+    ic.teleport.cooldown_until = Some(now + total + COOLDOWN);
     tracing::info!("walk {start:?} -> {end_tile:?}: {} steps", path.len());
     total
 }
 
 // ── Command ──────────────────────────────────────────────────────────────────
 
-/// `/tp` toggles Ctrl+click, `/tp <x> <y>` goes there, `/tp speed <ms>`.
+/// `/tp` toggles click teleport, `/tp <x> <y>` goes there, `/tp speed <ms>`,
+/// `/tp key <combo>` binds the trigger key.
 pub fn tp(ic: &mut Interceptor, args: &[&str]) {
     match args {
         [] => {
             ic.teleport.enabled = !ic.teleport.enabled;
-            if ic.teleport.shown_extended {
-                show_range(ic, false);
-            }
-            if ic.teleport.enabled {
-                say(ic, "teleport `2on``: hold `wCtrl`` and click anywhere you can reach");
+            let on = ic.teleport.enabled;
+            show_range(ic, on);
+            if on {
+                say(ic, format!("teleport `2on``: hold `w{}`` and click a tile to go there", ic.teleport.hotkey));
             } else {
                 say(ic, "teleport `4off``");
             }
         }
+        ["key", rest @ ..] if !rest.is_empty() => {
+            // `Ctrl + T` arrives as three arguments; rebuild one combo.
+            let combo = rest.iter().copied().filter(|p| *p != "+").collect::<Vec<_>>().join("+");
+            match Hotkey::parse(&combo) {
+                Some(h) => {
+                    ic.teleport.hotkey = h;
+                    say(ic, format!("teleport key `w{}``: hold it and click a tile", ic.teleport.hotkey));
+                }
+                None => warn(ic, "key must be a key or a combo, e.g. T, Ctrl+T, F1, Mouse4"),
+            }
+        }
         ["speed", ms] => match ms.parse::<u64>() {
-            Ok(ms) if (10..=500).contains(&ms) => {
+            Ok(ms) if (MIN_STEP_MS..=MAX_STEP_MS).contains(&ms) => {
                 ic.teleport.step = Duration::from_millis(ms);
                 say(ic, format!("teleport step `w{ms}ms`` per tile"));
             }
-            _ => warn(ic, "speed must be 10-500 ms per tile"),
+            _ => warn(ic, format!("speed must be {MIN_STEP_MS}-{MAX_STEP_MS} ms per tile")),
         },
         [x, y] => match (x.parse(), y.parse()) {
             (Ok(x), Ok(y)) => teleport_to(ic, (x, y)),
             _ => warn(ic, format!("usage: {}tp <x> <y>", ic.cfg.command.prefix)),
         },
-        _ => warn(ic, format!("usage: {}tp, {}tp <x> <y>, {}tp speed <ms>", ic.cfg.command.prefix, ic.cfg.command.prefix, ic.cfg.command.prefix)),
+        _ => warn(ic, format!("usage: {}tp, {}tp <x> <y>, {}tp speed <ms>, {}tp key <combo>", ic.cfg.command.prefix, ic.cfg.command.prefix, ic.cfg.command.prefix, ic.cfg.command.prefix)),
     }
 }
 
@@ -350,6 +629,28 @@ mod tests {
         assert_eq!(tile_of((1093.0, 738.0)), (34, 23));
         assert_eq!(tile_of((64.0, 64.0)), (2, 2));
     }
+
+    #[test]
+    fn hotkey_parses_keys_combos_and_side_buttons() {
+        let h = Hotkey::parse("Ctrl+Shift+T").unwrap();
+        assert!(h.ctrl && h.shift && !h.alt && h.key.as_deref() == Some("T"));
+        assert_eq!(h.to_string(), "Ctrl+Shift+T");
+        assert_eq!(Hotkey::parse("F1").unwrap().key.as_deref(), Some("F1"));
+        assert_eq!(Hotkey::parse("mouse4").unwrap().key.as_deref(), Some("Mouse4"));
+        assert_eq!(Hotkey::parse("back").unwrap().key.as_deref(), Some("Mouse4"));
+        assert_eq!(Hotkey::parse("Mouse5").unwrap().vk(), Some(0x06));
+        assert!(Hotkey::parse("Ctrl").unwrap().key.is_none());
+        assert!(Hotkey::parse("Ctrl+").is_none());
+        assert!(Hotkey::parse("T+T").is_none());
+    }
+
+    #[test]
+    fn overlay_seconds_use_a_decimal_comma() {
+        assert_eq!(seconds(Duration::from_millis(480)), "0,48");
+        assert_eq!(seconds(Duration::from_millis(400)), "0,4");
+        assert_eq!(seconds(Duration::from_millis(1250)), "1,25");
+        assert_eq!(seconds(Duration::ZERO), "0,0");
+    }
 }
 
 #[cfg(test)]
@@ -358,7 +659,18 @@ mod flow_tests {
     use crate::config::Config;
     use crate::proxy::Direction;
     use crate::proxy::world::Tile;
+    use std::cell::Cell;
     use std::sync::Arc;
+
+    thread_local! {
+        static TEST_NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+    fn test_now() -> Instant {
+        TEST_NOW.with(|c| c.get().unwrap_or_else(Instant::now))
+    }
+    fn bump_test_now(d: Duration) {
+        TEST_NOW.with(|c| c.set(Some(test_now() + d)));
+    }
 
     const DIRT: u16 = 2;
     const PLATFORM: u16 = 102;
@@ -400,7 +712,7 @@ mod flow_tests {
         assert!(find_path(&m, &items(), 0, (0, 2), (0, 0)).is_some());
     }
 
-    fn ic_in(m: WorldMap, ctrl: fn() -> bool) -> Interceptor {
+    fn ic_in(m: WorldMap) -> Interceptor {
         let mut cfg = Config::default();
         cfg.log.text = false;
         cfg.log.variant = false;
@@ -409,16 +721,18 @@ mod flow_tests {
         ic.session.net_id = Some(2);
         ic.session.pos = Some((0.0, 64.0)); // tile (0,2)
         ic.teleport.enabled = true;
-        ic.teleport.ctrl = ctrl;
         ic.teleport.build_range = Some(2);
         ic.teleport.punch_range = Some(2);
+        ic.teleport.hotkey_read = |_| false;
         ic
     }
 
-    fn click(ic: &mut Interceptor, x: i32, y: i32) -> Verdict {
+    /// A real click from the game; `place` is the right mouse button.
+    fn click(ic: &mut Interceptor, x: i32, y: i32, place: bool) -> Verdict {
+        let button = if place { PacketFlags::PLACE } else { PacketFlags::PUNCH };
         let pkt = GameUpdatePacket {
             packet_type: GamePacketType::State,
-            flags: PacketFlags::STANDING | PacketFlags::PUNCH | PacketFlags::TILE_CHANGE,
+            flags: PacketFlags::STANDING | PacketFlags::TILE_CHANGE | button,
             vec_x: 0.0,
             vec_y: 64.0,
             int_x: x,
@@ -428,17 +742,82 @@ mod flow_tests {
         ic.handle(Direction::ToServer, &Message::Game(pkt).encode())
     }
 
-    #[test]
-    fn ctrl_click_walks_there() {
-        let mut ic = ic_in(map(&["......", ".####.", "......", "######"]), || true);
-        assert_eq!(click(&mut ic, 5, 0), Verdict::Drop);
-        let effects = ic.take_effects();
-        let states = effects
+    fn tile_change(ic: &mut Interceptor, x: i32, y: i32, value: u32) -> Verdict {
+        let pkt = GameUpdatePacket {
+            packet_type: GamePacketType::TileChangeRequest,
+            int_x: x,
+            int_y: y,
+            value,
+            ..Default::default()
+        };
+        ic.handle(Direction::ToServer, &Message::Game(pkt).encode())
+    }
+
+    fn walk_states(ic: &mut Interceptor) -> usize {
+        ic.take_effects()
             .iter()
             .filter(|e| matches!(e, Effect::Later(_, inner) if matches!(**inner, Effect::ToServer(_))))
-            .count();
-        assert_eq!(states, 7); // (1,2)..(5,2), (5,1), (5,0)
-        // Client-side calls, in order: OnSetPos, then the "Teleported to" line.
+            .count()
+    }
+
+    #[test]
+    fn in_range_right_click_is_forwarded_immediately() {
+        let mut ic = ic_in(map(&["......", "......", "......"]));
+        assert_eq!(click(&mut ic, 2, 2, true), Verdict::Forward);
+        assert_eq!(tile_change(&mut ic, 2, 2, 10), Verdict::Forward);
+        assert!(ic.take_effects().is_empty(), "nothing is held back or delayed");
+    }
+
+    #[test]
+    fn unknown_range_forwards_clicks() {
+        let mut ic = ic_in(map(&["......", "......", "......"]));
+        ic.teleport.build_range = None;
+        assert_eq!(click(&mut ic, 5, 0, true), Verdict::Forward, "never break building before the range is known");
+    }
+
+    #[test]
+    fn hotkey_click_teleports_without_holding_a_block() {
+        let mut ic = ic_in(map(&["......", ".####.", "......", "######"]));
+        ic.teleport.hotkey_read = |_| true;
+        // `place = false` is a fist click: no block in hand.
+        assert_eq!(click(&mut ic, 5, 0, false), Verdict::Drop);
+        assert_eq!(walk_states(&mut ic), 7);
+        assert!(ic.teleport.busy_until.is_some());
+    }
+
+    #[test]
+    fn hotkey_click_teleports_to_a_close_tile() {
+        let mut ic = ic_in(map(&["......", ".####.", "......", "######"]));
+        ic.teleport.hotkey_read = |_| true;
+        assert_eq!(click(&mut ic, 2, 2, true), Verdict::Drop);
+        assert_eq!(walk_states(&mut ic), 2, "close tile, but the bound key means teleport");
+    }
+
+    #[test]
+    fn companion_packet_does_not_start_a_second_walk() {
+        let mut ic = ic_in(map(&["......", ".####.", "......", "######"]));
+        ic.teleport.hotkey_read = |_| true;
+        TEST_NOW.with(|c| c.set(Some(Instant::now())));
+        ic.teleport.now = test_now;
+        assert_eq!(click(&mut ic, 5, 0, true), Verdict::Drop);
+        assert_eq!(walk_states(&mut ic), 7);
+        // Pretend the walk ended; the second packet of the same click must not
+        // start another walk even though the cooldown is still running.
+        ic.teleport.busy_until = None;
+        bump_test_now(Duration::from_millis(50));
+        assert_eq!(tile_change(&mut ic, 5, 0, 10), Verdict::Drop);
+        assert_eq!(walk_states(&mut ic), 0);
+    }
+
+    #[test]
+    fn teleport_to_sends_the_walk_and_overlay() {
+        let mut ic = ic_in(map(&["......", ".####.", "......", "######"]));
+        teleport_to(&mut ic, (5, 0));
+        let effects = ic.take_effects();
+        assert_eq!(
+            effects.iter().filter(|e| matches!(e, Effect::Later(_, inner) if matches!(**inner, Effect::ToServer(_)))).count(),
+            7
+        );
         let calls: Vec<(i32, crate::protocol::VariantList)> = effects
             .iter()
             .filter_map(|e| match e {
@@ -456,68 +835,178 @@ mod flow_tests {
         assert_eq!(calls[0].1.function(), Some("OnSetPos"));
         assert_eq!(calls[0].1.get(1), Some(&Variant::Vec2(160.0, 0.0)));
         let text = calls[1].1.get(1).and_then(Variant::as_str).unwrap();
-        assert!(text.contains("Teleported to `w(5, 0)``"), "{text}");
-        // The client's own movement is held back meanwhile.
-        assert_eq!(click(&mut ic, 0, 0), Verdict::Drop);
+        assert_eq!(text, "Teleported (7 tiles) 0,98s");
+    }
+
+    /// Game packets we sent the client in order, ignoring warnings.
+    fn to_client_games(ic: &mut Interceptor) -> Vec<GameUpdatePacket> {
+        let mut out = Vec::new();
+        for e in ic.take_effects() {
+            if let Effect::ToClient(b) = e {
+                if let Some(Message::Game(p)) = Message::decode(&b) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    /// Text of the screen overlay warnings we emitted.
+    fn overlay_texts(ic: &mut Interceptor) -> Vec<String> {
+        let mut out = Vec::new();
+        for e in ic.take_effects() {
+            if let Effect::ToClient(b) = e {
+                if let Some(Message::Game(p)) = Message::decode(&b) {
+                    if let Some(vl) = crate::protocol::VariantList::parse(&p.extra) {
+                        if let Some(t) = vl.get(1).and_then(Variant::as_str) {
+                            out.push(t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn character_state_is_enlarged_for_the_client_only() {
+        let mut ic = ic_in(map(&["......", "......"]));
+        let pkt = GameUpdatePacket {
+            packet_type: GamePacketType::SetCharacterState,
+            jump_count: RANGE_BASE + 5,
+            animation_type: RANGE_BASE + 5,
+            net_id: 2,
+            ..Default::default()
+        };
+        let b = match on_character_state(&mut ic, pkt) {
+            Verdict::Replace(b) => b,
+            _ => panic!("expected a replaced packet"),
+        };
+        // The real ranges stay untouched in our session data...
+        assert_eq!(ic.teleport.build_range, Some(5));
+        assert_eq!(ic.teleport.punch_range, Some(5));
+        assert_eq!(ic.teleport.shown_extended, true);
+        // ...and the client sees the enlarged range.
+        let sent = match Message::decode(&b) {
+            Some(Message::Game(p)) => p,
+            _ => panic!("not a game packet"),
+        };
+        assert_eq!(sent.jump_count, RANGE_BASE + EXTENDED_RANGE);
+        assert_eq!(sent.animation_type, RANGE_BASE + EXTENDED_RANGE);
+    }
+
+    #[test]
+    fn character_state_of_other_players_is_ignored() {
+        let mut ic = ic_in(map(&["......"]));
+        let pkt = GameUpdatePacket {
+            packet_type: GamePacketType::SetCharacterState,
+            jump_count: RANGE_BASE + 9,
+            animation_type: RANGE_BASE + 9,
+            net_id: 99,
+            ..Default::default()
+        };
+        assert_eq!(on_character_state(&mut ic, pkt), Verdict::Forward);
+        assert_eq!(ic.teleport.build_range, Some(2), "our own range is untouched");
+        assert_eq!(ic.teleport.punch_range, Some(2));
+    }
+
+    #[test]
+    fn tick_sends_extended_once_the_net_id_is_known() {
+        let mut ic = ic_in(map(&["......", "......"]));
+        ic.session.net_id = None;
+        let pkt = GameUpdatePacket {
+            packet_type: GamePacketType::SetCharacterState,
+            jump_count: RANGE_BASE + 3,
+            animation_type: RANGE_BASE + 3,
+            net_id: 2,
+            ..Default::default()
+        };
+        assert_eq!(on_character_state(&mut ic, pkt), Verdict::Forward);
+        ic.session.net_id = Some(2);
+        tick(&mut ic);
+        assert_eq!(to_client_games(&mut ic).last().map(|p| p.jump_count), Some(RANGE_BASE + EXTENDED_RANGE));
+        tick(&mut ic);
+        assert!(to_client_games(&mut ic).is_empty(), "the extended packet is already up to date");
+    }
+
+    #[test]
+    fn toggling_teleport_off_restores_the_real_range() {
+        let mut ic = ic_in(map(&["......", "......"]));
+        let pkt = GameUpdatePacket {
+            packet_type: GamePacketType::SetCharacterState,
+            jump_count: RANGE_BASE + 4,
+            animation_type: RANGE_BASE + 4,
+            net_id: 2,
+            ..Default::default()
+        };
+        on_character_state(&mut ic, pkt);
+        ic.take_effects();
+        ic.teleport.enabled = false;
+        tick(&mut ic);
+        assert_eq!(to_client_games(&mut ic).last().map(|p| p.jump_count), Some(RANGE_BASE + 4));
+        // Turning it on again re-enlarges the range.
+        ic.teleport.enabled = true;
+        tick(&mut ic);
+        assert_eq!(to_client_games(&mut ic).last().map(|p| p.jump_count), Some(RANGE_BASE + EXTENDED_RANGE));
+    }
+
+    #[test]
+    fn cooldown_blocks_new_teleports_and_expires() {
+        let mut ic = ic_in(map(&["......", "......", "......"]));
+        teleport_to(&mut ic, (5, 0)); // walks 7 tiles
+        ic.take_effects();
+        assert!(ic.teleport.cooldown_until.is_some());
+        // The walk is done; teleport is refused while cooling down, place is not.
+        ic.teleport.busy_until = None;
+        assert_eq!(click(&mut ic, 2, 2, true), Verdict::Forward, "place works during cooldown");
+        teleport_to(&mut ic, (0, 0));
+        let warnings = overlay_texts(&mut ic);
+        assert!(warnings.iter().any(|t| t.contains("cooldown")), "a warning is shown");
+        assert_eq!(walk_states(&mut ic), 0, "no new walk during cooldown");
+        // After the cooldown passes, teleport works again.
+        ic.teleport.cooldown_until = Some(Instant::now() - Duration::from_secs(1));
+        ic.session.pos = Some((0.0, 64.0)); // back to the start tile
+        teleport_to(&mut ic, (5, 0));
+        assert_eq!(walk_states(&mut ic), 7);
+    }
+
+    #[test]
+    fn tp_speed_is_validated() {
+        let mut ic = ic_in(map(&["......"]));
+        tp(&mut ic, &["speed", "0"]);
+        assert_eq!(ic.teleport.step, DEFAULT_STEP, "below the minimum is rejected");
+        tp(&mut ic, &["speed", "1"]);
+        assert_eq!(ic.teleport.step, Duration::from_millis(1));
+        tp(&mut ic, &["speed", "500"]);
+        assert_eq!(ic.teleport.step, Duration::from_millis(500));
+        tp(&mut ic, &["speed", "501"]);
+        assert_eq!(ic.teleport.step, Duration::from_millis(500), "above the maximum is rejected");
+    }
+
+    #[test]
+    fn tp_key_accepts_spaced_combos() {
+        let mut ic = ic_in(map(&["......"]));
+        tp(&mut ic, &["key", "Ctrl", "+", "Shift", "+", "T"]);
+        assert_eq!(ic.teleport.hotkey, Hotkey::parse("Ctrl+Shift+T").unwrap());
+        tp(&mut ic, &["key", "Mouse4"]);
+        assert_eq!(ic.teleport.hotkey.key.as_deref(), Some("Mouse4"));
     }
 
     #[test]
     fn plain_clicks_respect_the_real_range() {
-        let mut ic = ic_in(map(&["......", "......", "......"]), || false);
-        assert_eq!(click(&mut ic, 2, 2), Verdict::Forward);
-        assert_eq!(click(&mut ic, 5, 0), Verdict::Drop);
+        let mut ic = ic_in(map(&["......", "......", "......"]));
+        assert_eq!(click(&mut ic, 2, 2, false), Verdict::Forward);
+        // Without the bound key, a click the server would reject is simply dropped.
+        assert_eq!(click(&mut ic, 5, 0, false), Verdict::Drop);
+        assert_eq!(walk_states(&mut ic), 0);
         ic.teleport.enabled = false;
-        assert_eq!(click(&mut ic, 5, 0), Verdict::Forward);
+        assert_eq!(click(&mut ic, 5, 0, false), Verdict::Forward);
     }
 
     #[test]
-    fn range_follows_the_ctrl_key() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static CTRL: AtomicBool = AtomicBool::new(false);
-        let mut ic = ic_in(map(&["."]), || CTRL.load(Ordering::Relaxed));
-        let state = GameUpdatePacket {
-            packet_type: GamePacketType::SetCharacterState,
-            net_id: 2,
-            jump_count: 131,
-            animation_type: 131,
-            ..Default::default()
-        };
-        // Ctrl up: the real range goes through unchanged.
-        assert_eq!(ic.handle(Direction::ToClient, &Message::Game(state).encode()), Verdict::Forward);
-        let shown = |ic: &mut Interceptor| -> Option<u8> {
-            ic.take_effects().iter().find_map(|e| match e {
-                Effect::ToClient(b) => match Message::decode(b)? {
-                    Message::Game(p) if p.packet_type == GamePacketType::SetCharacterState => Some(p.jump_count),
-                    _ => None,
-                },
-                _ => None,
-            })
-        };
-        ic.tick();
-        assert_eq!(shown(&mut ic), None);
-        CTRL.store(true, Ordering::Relaxed);
-        ic.tick();
-        assert_eq!(shown(&mut ic), Some(126 + EXTENDED_RANGE));
-        ic.tick();
-        assert_eq!(shown(&mut ic), None); // only on change
-        CTRL.store(false, Ordering::Relaxed);
-        ic.tick();
-        assert_eq!(shown(&mut ic), Some(131));
-    }
-
-    #[test]
-    fn range_is_enlarged_for_the_client_only() {
-        let mut ic = ic_in(map(&["."]), || true);
-        let state = GameUpdatePacket {
-            packet_type: GamePacketType::SetCharacterState,
-            net_id: 2,
-            jump_count: 131,
-            animation_type: 131,
-            ..Default::default()
-        };
-        let Verdict::Replace(b) = ic.handle(Direction::ToClient, &Message::Game(state).encode()) else { panic!() };
-        let Some(Message::Game(p)) = Message::decode(&b) else { panic!() };
-        assert_eq!((p.jump_count, p.animation_type), (126 + EXTENDED_RANGE, 126 + EXTENDED_RANGE));
-        assert_eq!((ic.teleport.build_range, ic.teleport.punch_range), (Some(5), Some(5)));
+    fn clicks_during_a_walk_are_swallowed() {
+        let mut ic = ic_in(map(&["......", "......", "......"]));
+        ic.teleport.busy_until = Some(Instant::now() + Duration::from_secs(1));
+        assert_eq!(click(&mut ic, 2, 2, false), Verdict::Drop);
     }
 }

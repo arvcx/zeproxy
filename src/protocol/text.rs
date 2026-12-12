@@ -41,6 +41,7 @@ impl TextPacket {
         }
     }
 
+
     pub fn lines(&self) -> &[(String, Option<String>)] {
         &self.lines
     }

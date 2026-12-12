@@ -1,7 +1,7 @@
 //! Other players: auto pull/ban lists, ban words, hidden names, hidden
 //! clothes and `/lp`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::protocol::{GameUpdatePacket, Message, TextPacket, Variant, VariantList};
 
@@ -14,6 +14,8 @@ use super::tools::show;
 
 /// Give the joining player's client a moment before pulling/banning.
 const JOIN_DELAY: Duration = Duration::from_millis(500);
+/// At most one `/automsg` greeting per few seconds, even during a world hop.
+const AUTO_MSG_COOLDOWN: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListKind {
@@ -152,6 +154,17 @@ pub fn on_dialog(ic: &mut Interceptor, ret: &DialogReturn) -> bool {
 
 /// A player appeared in the world.
 pub fn on_player_joined(ic: &mut Interceptor, name: &str) {
+    if let Some(text) = ic.features.auto_msg.clone() {
+        if !text.is_empty() {
+            let now = Instant::now();
+            let due = ic.features.auto_msg_at.is_none_or(|at| now.duration_since(at) >= AUTO_MSG_COOLDOWN);
+            if due {
+                let target = if name.contains(' ') { format!("\"{name}\"") } else { name.to_string() };
+                ic.emit(Effect::chat(&format!("/msg {target} {text}")).later(JOIN_DELAY));
+                ic.features.auto_msg_at = Some(now);
+            }
+        }
+    }
     let action = if ic.features.auto_ban.contains(name) {
         "ban"
     } else if ic.features.auto_pull.contains(name) {
@@ -165,6 +178,26 @@ pub fn on_player_joined(ic: &mut Interceptor, name: &str) {
         ic.features.last_pulled = Some(name.to_string());
     }
     say(ic, format!("auto {action} `w{name}``"));
+}
+
+/// `/automsg [text|off]`: whisper a greeting to people entering your world.
+pub fn auto_msg(ic: &mut Interceptor, args: &[&str]) {
+    match args.first().map(|s| s.to_ascii_lowercase()) {
+        Some(v) if v == "off" || v == "0" => {
+            ic.features.auto_msg = None;
+            say(ic, "auto message `4off``");
+        }
+        Some(_) => {
+            let text = args.join(" ");
+            ic.features.auto_msg = Some(text.clone());
+            ic.features.auto_msg_at = None;
+            say(ic, format!("auto message `w{text}`` (whispers people who enter your world)"));
+        }
+        None => match &ic.features.auto_msg {
+            Some(text) => say(ic, format!("auto message `w{text}`` (`{p}/automsg off` to stop)", p = ic.cfg.command.prefix)),
+            None => say(ic, format!("auto message `4off`` (`{p}/automsg <text>` to start)", p = ic.cfg.command.prefix)),
+        },
+    }
 }
 
 /// Talk bubble text of someone's chat: `CP:0_PL:0_OID:_player_chat=hello`.
@@ -252,14 +285,77 @@ fn toggle_hidden(ic: &mut Interceptor, name: &str) {
 
 /// An empty name tag (a bare colour code renders nothing).
 const HIDDEN_NAME: &str = "``";
+/// What `/hide` shows instead of every other player's name.
+const ZEPHYR_ALIAS: &str = "Zephyr";
 
-/// Blanks the name in a hidden player's spawn packet.
-pub fn hide_spawn_name(ic: &Interceptor, mut pkt: GameUpdatePacket, mut vl: VariantList, name: &str) -> Option<Verdict> {
-    if !ic.features.hidden_names.contains(&name.to_lowercase()) {
+/// `/hide`: show everyone else as Zephyr. Our own name is never touched, so a
+/// colourful `/zep` name (with its ping suffix) stays exactly as it is.
+/// `/hide off` puts the real names back.
+pub fn hide(ic: &mut Interceptor, args: &[&str]) {
+    if args.first().is_some_and(|a| a.eq_ignore_ascii_case("off")) {
+        ic.features.hide_all_names = false;
+        for (id, raw) in original_names(ic) {
+            ic.emit(Effect::client_call(id, vec![Variant::String("OnNameChanged".into()), Variant::String(raw)]));
+        }
+        say(ic, "real names shown again");
+        return;
+    }
+    ic.features.hide_all_names = true;
+    let mut changed = 0;
+    for (id, _) in original_names(ic) {
+        ic.emit(Effect::client_call(
+            id,
+            vec![Variant::String("OnNameChanged".into()), Variant::String(ZEPHYR_ALIAS.into())],
+        ));
+        changed += 1;
+    }
+    say(ic, format!(
+        "`w{changed}`` players shown as `w{ZEPHYR_ALIAS}`` (only on your screen; {}hide off to undo)",
+        ic.cfg.command.prefix
+    ));
+}
+
+/// Other players in this world, excluding us, with the names the server sent.
+fn original_names(ic: &Interceptor) -> Vec<(i32, String)> {
+    let me = ic.session.net_id;
+    ic.session
+        .players
+        .iter()
+        .filter(|(id, _)| Some(**id) != me)
+        .map(|(id, _)| (*id, ic.session.player_raw.get(id).cloned().unwrap_or_default()))
+        .collect()
+}
+
+/// `/ghost`: reveal players the server marked invisible (`invis|1`).
+///
+/// Growtopia's `invis` field is a client-side hint: the server still spawns the
+/// avatar, the client just skips drawing it. Clearing the field on the way in
+/// makes those players render normally. Applies as players spawn or enter; for
+/// people already in the world, re-enter.
+pub fn ghost(ic: &mut Interceptor, _: &[&str]) {
+    ic.features.ghost = !ic.features.ghost;
+    let state = if ic.features.ghost { "`2on``" } else { "`4off``" };
+    say(ic, format!("reveal invisible players {state} (applies as players enter; re-enter for everyone)"));
+}
+
+/// Rewrites another player's spawn packet: individually hidden names stay
+/// blank, `/hide` shows everyone else as Zephyr, and `/ghost` clears the
+/// `invis` marker so invisible players are drawn. `None` = leave untouched.
+pub fn rewrite_spawn(ic: &Interceptor, mut pkt: GameUpdatePacket, mut vl: VariantList, name: &str) -> Option<Verdict> {
+    let hidden = ic.features.hidden_names.contains(&name.to_lowercase());
+    let mut spawn = TextPacket::parse(vl.get(1)?.as_str()?);
+    let mut changed = false;
+    if hidden || ic.features.hide_all_names {
+        spawn.set("name", if hidden { HIDDEN_NAME } else { ZEPHYR_ALIAS });
+        changed = true;
+    }
+    if ic.features.ghost && spawn.get("invis").is_some_and(|v| v != "0") {
+        spawn.set("invis", "0");
+        changed = true;
+    }
+    if !changed {
         return None;
     }
-    let mut spawn = TextPacket::parse(vl.get(1)?.as_str()?);
-    spawn.set("name", HIDDEN_NAME);
     vl.0[1] = Variant::String(spawn.render());
     pkt.extra = vl.serialize();
     Some(Verdict::Replace(Message::Game(pkt).encode()))

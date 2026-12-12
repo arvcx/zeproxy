@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::config::ReportConfig;
+use crate::config::Config;
 
 /// How often spins and errors go out.
 const SEND_EVERY: Duration = Duration::from_secs(60);
@@ -170,27 +170,40 @@ pub fn scrub(text: &str) -> String {
 }
 
 /// Turns sharing on as configured and starts the sender. Called once at start.
-pub fn start(cfg: &ReportConfig) {
+pub fn start(cfg: &Config) {
+    let report = &cfg.report;
     // An empty address means the project's own panel.
-    let url = if cfg.url.trim().is_empty() { crate::config::DEFAULT_REPORT_URL } else { cfg.url.trim() };
+    let url = if report.url.trim().is_empty() { crate::config::DEFAULT_REPORT_URL } else { report.url.trim() };
     let url = url.trim_end_matches('/').to_string();
-    if !cfg.enabled || url.is_empty() || STARTED.swap(true, Ordering::Relaxed) {
+    if !report.enabled || url.is_empty() || STARTED.swap(true, Ordering::Relaxed) {
         return;
     }
     if !url.starts_with("https://") {
         tracing::warn!("report.url must start with https://, sharing stays off");
         return;
     }
-    VENDS_ON.store(cfg.vends, Ordering::Relaxed);
-    SPINS_ON.store(cfg.spins, Ordering::Relaxed);
-    ERRORS_ON.store(cfg.errors, Ordering::Relaxed);
+    // Keep telemetry behind the same SOCKS5 proxy as the game traffic.
+    let proxy = if cfg.upstream.socks5.trim().is_empty() {
+        None
+    } else {
+        match crate::proxy::socks5::Socks5Proxy::parse(&cfg.upstream.socks5) {
+            Ok(p) => Some(p.http_url()),
+            Err(e) => {
+                tracing::warn!("report: invalid SOCKS5 proxy: {e:#}");
+                None
+            }
+        }
+    };
+    VENDS_ON.store(report.vends, Ordering::Relaxed);
+    SPINS_ON.store(report.spins, Ordering::Relaxed);
+    ERRORS_ON.store(report.errors, Ordering::Relaxed);
     let install = install_id();
-    tracing::info!("sharing with {url}: vends {}, spins {}, errors {}", cfg.vends, cfg.spins, cfg.errors);
+    tracing::info!("sharing with {url}: vends {}, spins {}, errors {}", report.vends, report.spins, report.errors);
     let (tx, rx) = mpsc::channel();
     if let Ok(mut n) = NUDGE.lock() {
         *n = Some(tx);
     }
-    let spawned = std::thread::Builder::new().name("report".into()).spawn(move || sender(url, install, rx));
+    let spawned = std::thread::Builder::new().name("report".into()).spawn(move || sender(url, install, rx, proxy));
     if let Err(e) = spawned {
         tracing::warn!("report sender not started: {e}");
     }
@@ -218,9 +231,21 @@ fn install_id() -> String {
     id
 }
 
-fn sender(url: String, install: String, nudge: mpsc::Receiver<()>) {
+fn sender(url: String, install: String, nudge: mpsc::Receiver<()>, proxy: Option<String>) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-    let client = match reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent(concat!("gtproxy/", env!("CARGO_PKG_VERSION"))).build() {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent(concat!("zephyr/", env!("CARGO_PKG_VERSION")));
+    if let Some(url) = proxy {
+        match reqwest::Proxy::all(url) {
+            Ok(p) => builder = builder.proxy(p),
+            Err(e) => {
+                tracing::warn!("report proxy: {e}");
+                return;
+            }
+        }
+    }
+    let client = match builder.build() {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("report client: {e}");
@@ -321,7 +346,9 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorLayer {
             _ => return,
         };
         // Only our own code; not the sender itself (no loops).
-        if !meta.target().starts_with("gtproxy") || meta.target().starts_with("gtproxy::report") {
+        let target = meta.target();
+        let own_target = target == "zephyrproxy" || target.starts_with("zephyrproxy::");
+        if !own_target || target.starts_with("zephyrproxy::report") {
             return;
         }
         let mut text = String::new();

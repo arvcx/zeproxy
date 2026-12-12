@@ -1,14 +1,12 @@
-// Release builds are a windowed app; command-line use re-attaches to the
-// terminal it was started from (see `attach_console`).
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+//! ZephyrProxy entry point: the terminal console by default, plus a few
+//! maintenance commands (certificate trust, hosts cleanup).
 
 mod cert;
+mod cli;
 mod config;
+mod console_log;
 mod dns;
-mod embed;
 mod engine;
-mod gui;
-mod gui_background;
 mod hosts;
 mod http;
 mod items;
@@ -16,43 +14,33 @@ mod protocol;
 mod proxy;
 mod report;
 mod state;
-mod terminal;
-mod ui_log;
 
 use anyhow::{Result, bail};
 use tracing_subscriber::EnvFilter;
 
 use config::Config;
 
-const LOG_PATH: &str = "gtproxy.log";
+const LOG_PATH: &str = "zephyr.log";
 
 const USAGE: &str = "\
-usage: gtproxy [command]
+usage: zephyrproxy [command]
 
-  (none)          open the window (or the terminal when system.terminal = true)
-  gui             open the window
-  run             terminal mode: the proxy in the background, this terminal shows the log
+  (none)          open the console; the proxy starts immediately
+  tui             same as (none)
   cert install    trust the generated CA for the current Windows user
   cert uninstall  remove that CA again
-  hosts remove    remove leftover gtproxy lines from the hosts file
+  hosts remove    remove leftover ZephyrProxy lines from the hosts file
   help            show this text";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let windowed = matches!(args.as_slice(), [] | ["--start"] | ["gui"]);
-    if !windowed {
-        attach_console();
-    }
     use_project_dir();
     let cfg = Config::load_or_create()?;
-    // A plain start opens the terminal instead of the window when chosen in Settings.
-    let terminal = matches!(args.as_slice(), ["run"]) || (args.is_empty() && cfg.system.terminal);
-    if terminal && windowed {
-        attach_console();
-    }
-    init_logging(&cfg.log.level);
-    // Panics go to gtproxy.log too, not only to the console.
+    // The console owns the screen: tracing must not write to stderr while it runs.
+    let console = !matches!(args.as_slice(), [] | ["tui"] | ["--elevated"]);
+    init_logging(&cfg.log.level, console);
+    // Panics go to zephyr.log too, not only to the console.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         tracing::error!("panic: {info}");
@@ -60,13 +48,12 @@ fn main() -> Result<()> {
     }));
 
     match args.as_slice() {
-        _ if terminal => terminal::run(cfg),
-        [] | ["gui"] => gui::run(cfg, false),
-        // Restarted elevated by the window's Start button.
-        ["--start"] => gui::run(cfg, true),
+        [] | ["tui"] => cli::run(cfg, false),
+        // The automatic administrator restart; the console still starts the proxy.
+        ["--elevated"] => cli::run(cfg, true),
         ["cert", "install"] => {
             cert::install(&cfg.system.cert_dir)?;
-            println!("CA installed. Remove it later with `gtproxy cert uninstall`.");
+            println!("CA installed. Remove it later with `zephyrproxy cert uninstall`.");
             Ok(())
         }
         ["cert", "uninstall"] => cert::uninstall(),
@@ -98,8 +85,10 @@ fn use_project_dir() {
     let _ = std::env::set_current_dir(dir);
 }
 
-/// Logs to the console, to `gtproxy.log` (overwritten each run) and to the window's Log tab.
-fn init_logging(level: &str) {
+/// Logs to `zephyr.log` (overwritten each run) and to the console's ring
+/// buffer. `console` also sends the lines to stderr, for the maintenance
+/// commands; the TUI turns that off so nothing paints over the panels.
+fn init_logging(level: &str, console: bool) {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
@@ -107,33 +96,12 @@ fn init_logging(level: &str) {
     let file = std::fs::File::create(LOG_PATH)
         .ok()
         .map(|f| tracing_subscriber::fmt::layer().with_target(false).with_ansi(false).with_writer(std::sync::Mutex::new(f)));
+    let stderr = console.then(|| tracing_subscriber::fmt::layer().with_target(false));
     tracing_subscriber::registry()
         .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_target(false))
+        .with(stderr)
         .with(file)
         .with(report::ErrorLayer)
-        .with(tracing_subscriber::fmt::layer().with_target(false).with_ansi(false).with_writer(ui_log::writer))
+        .with(console_log::layer())
         .init();
 }
-
-/// Lets a windowed release build print to the terminal it was started from,
-/// or opens a console of its own (double click in terminal mode, elevated restart).
-#[cfg(windows)]
-fn attach_console() {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn AttachConsole(process: u32) -> i32;
-        fn AllocConsole() -> i32;
-        fn GetConsoleWindow() -> isize;
-    }
-    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
-    // SAFETY: no pointers; both fail harmlessly when a console is already there.
-    unsafe {
-        if GetConsoleWindow() == 0 && AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
-            AllocConsole();
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn attach_console() {}

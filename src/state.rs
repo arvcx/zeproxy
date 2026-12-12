@@ -10,6 +10,8 @@ pub struct Shared {
     /// the client connects to the ENet proxy.
     server_data_upstream: Mutex<Option<SocketAddr>>,
     stop: AtomicBool,
+    /// The proxy thread returned (cleanly or not); the console stops waiting.
+    finished: AtomicBool,
     /// The game refused our HTTPS certificate (CA not trusted).
     tls_failed: AtomicBool,
     /// Proxy commands from the window, run by the ENet bridge like chat commands.
@@ -33,6 +35,14 @@ impl Shared {
 
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn note_finished(&self) {
+        self.finished.store(true, Ordering::Relaxed);
+    }
+
+    pub fn finished(&self) -> bool {
+        self.finished.load(Ordering::Relaxed)
     }
 
     pub fn note_tls_failure(&self) {
@@ -83,6 +93,7 @@ pub struct Snapshot {
     pub fast_trash: bool,
     pub teleport: bool,
     pub teleport_step_ms: u64,
+    pub teleport_key: String,
     pub wheel_zoom: bool,
     pub hide_clothes: bool,
     pub me: bool,

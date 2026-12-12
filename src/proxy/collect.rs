@@ -67,8 +67,8 @@ fn distance(a: (i32, i32), b: (i32, i32)) -> u32 {
     (a.0 - b.0).unsigned_abs().max((a.1 - b.1).unsigned_abs())
 }
 
-/// Objects worth asking for now.
-fn wanted(ic: &Interceptor, now: Instant) -> Vec<WorldObject> {
+/// Objects worth asking for now; `only` narrows to a single item.
+fn wanted_for(ic: &Interceptor, only: Option<u32>, now: Instant) -> Vec<WorldObject> {
     let (Some(map), Some(pos)) = (ic.world.as_ref(), ic.session.pos) else { return Vec::new() };
     let c = &ic.collect;
     let me = tile_of(pos);
@@ -78,7 +78,7 @@ fn wanted(ic: &Interceptor, now: Instant) -> Vec<WorldObject> {
         .objects
         .iter()
         .filter(|o| o.item != 0)
-        .filter(|o| c.only.is_none_or(|id| id == o.item as u32))
+        .filter(|o| only.is_none_or(|id| id == o.item as u32))
         .filter(|o| !(c.skip_gems && o.item as u32 == GEMS))
         .filter(|o| !ic.fake_drops.is_fake(o.uid))
         .filter(|o| c.asked.get(&o.uid).is_none_or(|t| now.duration_since(*t) >= RETRY_AFTER))
@@ -98,11 +98,28 @@ fn wanted(ic: &Interceptor, now: Instant) -> Vec<WorldObject> {
     out
 }
 
+/// Objects worth asking for now, respecting the `only` setting.
+fn wanted(ic: &Interceptor, now: Instant) -> Vec<WorldObject> {
+    wanted_for(ic, ic.collect.only, now)
+}
+
 /// Asks the server for everything in range; returns how many were asked for.
 pub fn collect_once(ic: &mut Interceptor) -> usize {
     let now = Instant::now();
     let list = wanted(ic, now);
-    for o in &list {
+    ask(ic, &list, now)
+}
+
+/// Collects only `item` from here (a tap on an item row in `/scan`); every
+/// other item is left alone. Returns how many were asked for.
+pub fn collect_item(ic: &mut Interceptor, item: u32) -> usize {
+    let now = Instant::now();
+    let list = wanted_for(ic, Some(item), now);
+    ask(ic, &list, now)
+}
+
+fn ask(ic: &mut Interceptor, list: &[WorldObject], now: Instant) -> usize {
+    for o in list {
         let pkt = GameUpdatePacket {
             packet_type: GamePacketType::ItemActivateObjectRequest,
             vec_x: o.x,
@@ -164,7 +181,10 @@ fn page(ic: &mut Interceptor) {
         .text_input("interval", "Interval:", &c.interval.as_millis().to_string(), 5)
         .spacer()
         .button("collect_now", "`wCollect now``")
-        .small(&format!("Auto collect is {}. Shortcuts: /ac on/off, /collect now", onoff(c.auto)));
+        .small(&format!(
+            "Auto collect is {}. Shortcuts: /ac on|off|1|0|enable|disable, /collect now",
+            onoff(c.auto)
+        ));
     super::tools::show(ic, d, "Close", "Save");
 }
 
@@ -213,9 +233,21 @@ fn now_once(ic: &mut Interceptor) {
     }
 }
 
-/// `/ac`: auto collect on/off.
-pub fn ac(ic: &mut Interceptor, _: &[&str]) {
-    ic.collect.auto = !ic.collect.auto;
+/// `/ac` toggles auto collect; explicit forms set it: `1|0`, `on|off`,
+/// `enable|disable` (the common `enbale` typo works too).
+pub fn ac(ic: &mut Interceptor, args: &[&str]) {
+    const ON: &[&str] = &["1", "on", "enable", "enbale", "enabled", "true", "yes"];
+    const OFF: &[&str] = &["0", "off", "disable", "disabled", "false", "no"];
+    let wanted = match args.first().map(|a| a.to_ascii_lowercase()) {
+        None => None,
+        Some(v) if ON.contains(&v.as_str()) => Some(true),
+        Some(v) if OFF.contains(&v.as_str()) => Some(false),
+        Some(v) => {
+            warn(ic, format!("Use {}ac on|off, 1|0 or enable|disable (got \"{v}\")", ic.cfg.command.prefix));
+            return;
+        }
+    };
+    ic.collect.auto = wanted.unwrap_or(!ic.collect.auto);
     say(ic, format!("Auto collect {} (range {} tiles)", onoff(ic.collect.auto), ic.collect.range));
 }
 
@@ -332,7 +364,7 @@ mod tests {
         tick(&mut ic, now);
         assert!(asked(&mut ic).is_empty());
         let tp = TextPacket::parse(
-            "action|dialog_return\ndialog_name|gtproxy_collect\nbuttonClicked|\nauto|1\nshow|0\nskip_gems|0\nrange|5\nonly|\ninterval|250\n",
+            "action|dialog_return\ndialog_name|zephyr_collect\nbuttonClicked|\nauto|1\nshow|0\nskip_gems|0\nrange|5\nonly|\ninterval|250\n",
         );
         on_dialog(&mut ic, &DialogReturn::parse(&tp).unwrap());
         assert!(ic.collect.auto);
@@ -340,5 +372,28 @@ mod tests {
         ic.take_effects();
         tick(&mut ic, now);
         assert_eq!(asked(&mut ic), vec![2, 1]);
+    }
+
+    #[test]
+    fn ac_accepts_short_and_long_forms() {
+        let mut ic = ic();
+        for form in ["1", "ON", "enable", "ENBALE", "enabled", "yes", "true"] {
+            ic.collect.auto = false;
+            ac(&mut ic, &[form]);
+            assert!(ic.collect.auto, "{form} should turn auto collect on");
+        }
+        for form in ["0", "Off", "disable", "DISABLED", "no", "false"] {
+            ic.collect.auto = true;
+            ac(&mut ic, &[form]);
+            assert!(!ic.collect.auto, "{form} should turn auto collect off");
+        }
+        // No argument still toggles, and a bad word changes nothing.
+        ic.collect.auto = false;
+        ac(&mut ic, &[]);
+        assert!(ic.collect.auto);
+        ac(&mut ic, &[]);
+        assert!(!ic.collect.auto);
+        ac(&mut ic, &["maybe"]);
+        assert!(!ic.collect.auto);
     }
 }

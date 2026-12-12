@@ -1,8 +1,8 @@
 [package]
-name = "gtproxy"
+name = "zephyrproxy"
 version = "0.1.0"
 edition = "2024"
-description = "Growtopia MITM proxy: client <-> proxy <-> server"
+description = "ZephyrProxy: Growtopia MITM proxy with SOCKS5 upstream and ltoken login support"
 
 [dependencies]
 anyhow = "1"
@@ -24,11 +24,12 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
 # Upstream HTTPS client (lets us pin a host to the real IP, bypassing our own hosts entries)
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
+# SOCKS5 URL parsing (scheme, credentials, IPv6 hosts).
+url = "2"
 rcgen = "0.13"
-# Window handle for embedded mode (same version eframe uses).
-raw-window-handle = "0.6"
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "clipboard"] }
+# Terminal UI: status panels, live log, command line.
+ratatui = "0.30"
 
 # Standalone crate; keeps the parent GrowBots workspace from claiming it.
 [workspace]

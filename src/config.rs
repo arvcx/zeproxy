@@ -9,11 +9,35 @@ pub const CONFIG_PATH: &str = "config.toml";
 pub struct Config {
     pub proxy: ProxyConfig,
     pub upstream: UpstreamConfig,
+    pub login: LoginConfig,
     pub system: SystemConfig,
     pub log: LogConfig,
     pub command: CommandConfig,
-    pub ui: UiConfig,
     pub report: ReportConfig,
+}
+
+/// Growtopia token login. When `ltoken` is set, the client's normal
+/// GrowID/password login is replaced with the short `protocol / ltoken /
+/// platformID / adc` packet, so the account is authenticated by the token
+/// instead of the password.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoginConfig {
+    /// Base64 token from the Growtopia login server (`ltoken|...`). Empty = off.
+    pub ltoken: String,
+}
+
+impl Default for LoginConfig {
+    fn default() -> Self {
+        Self { ltoken: String::new() }
+    }
+}
+
+impl std::fmt::Debug for LoginConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let token = if self.ltoken.is_empty() { "" } else { "<redacted>" };
+        f.debug_struct("LoginConfig").field("ltoken", &token).finish()
+    }
 }
 
 /// Sharing with the web panel (`report.rs`). On by default; Settings turns it off.
@@ -21,7 +45,7 @@ pub struct Config {
 #[serde(default)]
 pub struct ReportConfig {
     pub enabled: bool,
-    /// Panel address, e.g. `https://example.com/gtproxy`; empty = the project's panel.
+    /// Panel address, e.g. `https://example.com/zephyr`; empty = the project's panel.
     pub url: String,
     pub vends: bool,
     pub spins: bool,
@@ -34,54 +58,8 @@ impl Default for ReportConfig {
     }
 }
 
-/// The project's panel; empty until the domain is set.
+/// Existing panel endpoint (kept from the old project name).
 pub const DEFAULT_REPORT_URL: &str = "https://gtproxy.xyz";
-
-/// Look of the desktop window; edited live in its Settings page.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UiConfig {
-    /// "title" (game title screen), "connecting" (login screen) or "plain".
-    pub backdrop: String,
-    pub background: [u8; 3],
-    pub sidebar: [u8; 3],
-    pub panel: [u8; 3],
-    pub rim: [u8; 3],
-    pub inset: [u8; 3],
-    pub button: [u8; 3],
-    pub accent: [u8; 3],
-    pub text: [u8; 3],
-    pub muted: [u8; 3],
-    /// Panel opacity, 0.3 - 1.0.
-    pub opacity: f32,
-    /// Multiplies every font size, 0.8 - 1.4.
-    pub font_scale: f32,
-    pub corner_radius: u8,
-    /// Embedded mode: the game window lives inside the proxy window.
-    pub embed_game: bool,
-}
-
-impl Default for UiConfig {
-    fn default() -> Self {
-        // Measured from the game's own screens.
-        Self {
-            backdrop: "title".into(),
-            background: [16, 52, 68],
-            sidebar: [11, 41, 54],
-            panel: [51, 121, 154],
-            rim: [133, 182, 202],
-            inset: [22, 87, 108],
-            button: [140, 196, 216],
-            accent: [58, 170, 55],
-            text: [255, 255, 255],
-            muted: [252, 230, 186],
-            opacity: 0.84,
-            font_scale: 1.0,
-            corner_radius: 8,
-            embed_game: false,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -94,7 +72,7 @@ pub struct ProxyConfig {
     pub enet_port: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpstreamConfig {
     /// Hosts tried in order for server_data.php.
@@ -103,6 +81,13 @@ pub struct UpstreamConfig {
     pub dns_server: String,
     /// Verify the real server's TLS certificate.
     pub verify_tls: bool,
+    /// Optional SOCKS5 proxy for all upstream traffic.
+    /// Examples: `socks5h://127.0.0.1:1080`, `socks5h://user:pass@host:1080`.
+    /// `socks5h` lets the proxy resolve DNS, which also bypasses the hosts file.
+    pub socks5: String,
+    /// Also route Growtopia's ENet (UDP) traffic through the SOCKS5 proxy.
+    /// Turn this off only for TCP-only proxies; gameplay would then go direct.
+    pub socks5_udp: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,14 +103,12 @@ pub struct SystemConfig {
     pub game_path: String,
     /// Start the game when the window's Start button is pressed.
     pub launch_game: bool,
-    /// Open the terminal instead of the window on a plain start.
-    pub terminal: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LogConfig {
-    /// tracing filter, e.g. "info" or "gtproxy=debug".
+    /// tracing filter, e.g. "info" or "zephyrproxy=debug".
     pub level: String,
     pub text: bool,
     pub game_packet: bool,
@@ -147,10 +130,10 @@ impl Default for Config {
         Self {
             proxy: ProxyConfig::default(),
             upstream: UpstreamConfig::default(),
+            login: LoginConfig::default(),
             system: SystemConfig::default(),
             log: LogConfig::default(),
             command: CommandConfig::default(),
-            ui: UiConfig::default(),
             report: ReportConfig::default(),
         }
     }
@@ -166,12 +149,28 @@ impl Default for ProxyConfig {
     }
 }
 
+impl std::fmt::Debug for UpstreamConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The SOCKS URL may contain a username and password.
+        let proxy = if self.socks5.is_empty() { "" } else { "<redacted>" };
+        f.debug_struct("UpstreamConfig")
+            .field("server_data_hosts", &self.server_data_hosts)
+            .field("dns_server", &self.dns_server)
+            .field("verify_tls", &self.verify_tls)
+            .field("socks5", &proxy)
+            .field("socks5_udp", &self.socks5_udp)
+            .finish()
+    }
+}
+
 impl Default for UpstreamConfig {
     fn default() -> Self {
         Self {
             server_data_hosts: vec!["www.growtopia1.com".into(), "www.growtopia2.com".into()],
             dns_server: "1.1.1.1:53".into(),
             verify_tls: true,
+            socks5: String::new(),
+            socks5_udp: true,
         }
     }
 }
@@ -184,7 +183,6 @@ impl Default for SystemConfig {
             settings_path: "settings.json".into(),
             game_path: String::new(),
             launch_game: true,
-            terminal: false,
         }
     }
 }
@@ -209,10 +207,6 @@ impl Default for CommandConfig {
 }
 
 impl Config {
-    pub fn save(&self) -> Result<()> {
-        std::fs::write(CONFIG_PATH, toml::to_string_pretty(self)?).with_context(|| format!("failed to write {CONFIG_PATH}"))
-    }
-
     /// Loads `config.toml`, writing the defaults first if it does not exist.
     pub fn load_or_create() -> Result<Self> {
         let path = Path::new(CONFIG_PATH);
@@ -224,5 +218,62 @@ impl Config {
         }
         let raw = std::fs::read_to_string(path).with_context(|| format!("failed to read {CONFIG_PATH}"))?;
         toml::from_str(&raw).with_context(|| format!("invalid {CONFIG_PATH}"))
+    }
+
+    /// Reads the file as it is on disk right now, changes only the upstream
+    /// proxy keys and writes it back. The text is patched line by line so
+    /// comments and every other setting stay exactly as they were.
+    pub fn set_upstream_proxy(socks5: Option<&str>, udp: Option<bool>) -> Result<Self> {
+        let raw = if Path::new(CONFIG_PATH).exists() {
+            std::fs::read_to_string(CONFIG_PATH).with_context(|| format!("failed to read {CONFIG_PATH}"))?
+        } else {
+            toml::to_string_pretty(&Config::default())?
+        };
+        let mut out = String::with_capacity(raw.len() + 64);
+        let mut section = String::new();
+        let (mut set_socks, mut set_udp) = (socks5.is_none(), udp.is_none());
+        for line in raw.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                section = trimmed.trim_matches(['[', ']']).trim().to_string();
+            }
+            if section == "upstream" {
+                if let Some((key, _)) = trimmed.split_once('=') {
+                    match key.trim() {
+                        "socks5" if !set_socks => {
+                            out.push_str(&format!("socks5 = \"{}\"\n", escape(socks5.unwrap_or_default())));
+                            set_socks = true;
+                            continue;
+                        }
+                        "socks5_udp" if !set_udp => {
+                            out.push_str(&format!("socks5_udp = {}\n", udp.unwrap_or(true)));
+                            set_udp = true;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        std::fs::write(CONFIG_PATH, out).with_context(|| format!("failed to write {CONFIG_PATH}"))?;
+        Self::load_or_create()
+    }
+}
+
+/// TOML basic-string escape for the proxy URL.
+fn escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::escape;
+
+    #[test]
+    fn a_proxy_url_survives_a_toml_round_trip() {
+        assert_eq!(escape("socks5h://user:p\"ss@host:1080"), "socks5h://user:p\\\"ss@host:1080");
+        assert_eq!(escape("socks5h://host:1080"), "socks5h://host:1080");
     }
 }

@@ -39,6 +39,7 @@ pub struct Settings {
     pub spam_interval_secs: u64,
     pub spam_rainbow: bool,
     pub hide_clothes: bool,
+    pub ghost: bool,
     pub hidden_names: BTreeSet<String>,
     pub auto_pull: NameList,
     pub auto_ban: NameList,
@@ -48,6 +49,7 @@ pub struct Settings {
     pub ping_alert_ms: Option<u32>,
     pub teleport: bool,
     pub teleport_step_ms: u64,
+    pub teleport_key: String,
     #[serde(rename = "unlimited_zoom")]
     pub wheel_zoom: bool,
     pub minimal: bool,
@@ -92,6 +94,7 @@ pub fn snapshot(ic: &Interceptor) -> Settings {
         spam_interval_secs: f.spam.interval.as_secs(),
         spam_rainbow: f.spam.rainbow,
         hide_clothes: f.hide_clothes,
+        ghost: f.ghost,
         hidden_names: f.hidden_names.clone(),
         auto_pull: f.auto_pull.clone(),
         auto_ban: f.auto_ban.clone(),
@@ -101,6 +104,7 @@ pub fn snapshot(ic: &Interceptor) -> Settings {
         ping_alert_ms: f.ping_alert_ms,
         teleport: ic.teleport.enabled,
         teleport_step_ms: ic.teleport.step.as_millis() as u64,
+        teleport_key: ic.teleport.hotkey.to_string(),
         wheel_zoom: super::zoom::enabled(),
         minimal: f.minimal,
         hide_level: f.hide_level,
@@ -137,6 +141,7 @@ pub fn apply(ic: &mut Interceptor, s: Settings) {
     f.spam.interval = Duration::from_secs(s.spam_interval_secs).max(super::features::SPAM_MIN_INTERVAL);
     f.spam.rainbow = s.spam_rainbow;
     f.hide_clothes = s.hide_clothes;
+    f.ghost = s.ghost;
     f.hidden_names = s.hidden_names;
     f.auto_pull = s.auto_pull;
     f.auto_ban = s.auto_ban;
@@ -162,7 +167,9 @@ pub fn apply(ic: &mut Interceptor, s: Settings) {
     c.interval = Duration::from_millis(s.collect_interval_ms.max(100));
     c.show_message = s.collect_message;
     ic.teleport.enabled = s.teleport;
-    ic.teleport.step = Duration::from_millis(s.teleport_step_ms.clamp(10, 500));
+    ic.teleport.step = Duration::from_millis(s.teleport_step_ms.clamp(1, 500));
+    ic.teleport.hotkey = super::teleport::Hotkey::parse(&s.teleport_key)
+        .unwrap_or_default();
     if s.wheel_zoom != super::zoom::enabled() {
         if let Err(e) = super::zoom::set_enabled(s.wheel_zoom) {
             tracing::warn!("{e}");
@@ -354,6 +361,19 @@ mod tests {
         assert_eq!(fresh.roulette.mode, SpinMode::Reme);
         assert!(fresh.features.auto_pull.entries.contains("bob"));
         assert_eq!(fresh.features.saved_worlds[0].target(), "START|ABC");
+    }
+
+    #[test]
+    fn teleport_hotkey_roundtrips_and_defaults() {
+        let mut ic = Interceptor::new(Default::default());
+        ic.teleport.hotkey = crate::proxy::teleport::Hotkey::parse("Ctrl+Shift+T").unwrap();
+        let json = serde_json::to_string(&snapshot(&ic)).unwrap();
+        let mut fresh = Interceptor::new(Default::default());
+        apply(&mut fresh, serde_json::from_str(&json).unwrap());
+        assert_eq!(fresh.teleport.hotkey.to_string(), "Ctrl+Shift+T");
+        // Files written before the key was configurable keep the old Ctrl behaviour.
+        apply(&mut fresh, serde_json::from_str(r#"{"fast_drop": true}"#).unwrap());
+        assert_eq!(fresh.teleport.hotkey.to_string(), "Ctrl");
     }
 
     #[test]

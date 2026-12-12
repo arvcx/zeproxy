@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::protocol::GameUpdatePacket;
 
-use super::commands::warn;
+use super::commands::{say, warn};
 use super::dialog::{Dialog, DialogReturn};
 use super::interceptor::Interceptor;
 
@@ -82,6 +82,8 @@ fn show_tab(ic: &mut Interceptor, tab: Tab, filter: Option<&str>) {
         Tab::Backgrounds => "Backgrounds",
         Tab::Floating => "Floating Items",
     };
+    // Only floating items can be picked up, so only they get a clickable row.
+    let collectible = tab == Tab::Floating;
     // Laid out like the game's own item lists (Extract-O-Snap): icon, "Name : count".
     let mut dialog = Dialog::new("scan")
         .title("Growscan 9000", icon)
@@ -92,6 +94,9 @@ fn show_tab(ic: &mut Interceptor, tab: Tab, filter: Option<&str>) {
         .button("scan_float", "Floating Items")
         .spacer()
         .text(&format!("`w{heading}:``"));
+    if collectible {
+        dialog = dialog.small("Tap an item to collect only that item from here; the rest are left alone.");
+    }
     if let Some(f) = &filter {
         dialog = dialog.small(&format!("Only items with \"{f}\" in the name"));
     }
@@ -99,7 +104,12 @@ fn show_tab(ic: &mut Interceptor, tab: Tab, filter: Option<&str>) {
         dialog = dialog.text("Nothing found.");
     }
     for (id, n, item) in list.iter().take(MAX_ROWS) {
-        dialog = dialog.item(*id, &format!("{item} : {n}"));
+        let row = format!("{item} : {n}");
+        dialog = if collectible {
+            dialog.item_button(*id, &row, &format!("collect_{id}"))
+        } else {
+            dialog.item(*id, &row)
+        };
     }
     if list.len() > MAX_ROWS {
         dialog = dialog.small(&format!("... and {} more", list.len() - MAX_ROWS));
@@ -135,22 +145,39 @@ pub fn on_dialog(ic: &mut Interceptor, ret: &DialogReturn) -> bool {
     if ret.name != "scan" {
         return false;
     }
-    let tab = match ret.button {
-        Some("scan_blocks") => Tab::Blocks,
-        Some("scan_bg") => Tab::Backgrounds,
-        Some("scan_float") => Tab::Floating,
-        _ => return true,
-    };
-    show_tab(ic, tab, None);
+    match ret.button {
+        Some("scan_blocks") => show_tab(ic, Tab::Blocks, None),
+        Some("scan_bg") => show_tab(ic, Tab::Backgrounds, None),
+        Some("scan_float") => show_tab(ic, Tab::Floating, None),
+        Some(b) => {
+            if let Some(item) = b.strip_prefix("collect_").and_then(|s| s.parse::<u32>().ok()) {
+                collect_only(ic, item);
+                // Reopen so the fresh counts and the item list are visible.
+                show_tab(ic, Tab::Floating, None);
+            }
+        }
+        None => {}
+    }
     true
+}
+
+/// A tap on an item row in `/scan`: collect only that item from here.
+fn collect_only(ic: &mut Interceptor, item: u32) {
+    ic.collect.only = Some(item);
+    let name = ic.items.name(item);
+    match super::collect::collect_item(ic, item) {
+        0 => warn(ic, format!("Nothing to collect: no {name} within {} tiles", ic.collect.range)),
+        n => say(ic, format!("Collecting {n} x {name} (only this item)")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::protocol::{GamePacketType, Message};
+    use crate::protocol::{GamePacketType, Message, TextPacket};
     use crate::proxy::Direction;
+    use crate::proxy::effect::Effect;
     use crate::proxy::world::{Tile, WorldMap};
     use std::sync::Arc;
 
@@ -199,5 +226,33 @@ mod tests {
         assert_eq!(counts(&ic, Tab::Floating), vec![(242, 20), (1796, 3)]);
         object(&mut ic, 5, 10, 0.0); // the Diamond Locks were picked up
         assert_eq!(counts(&ic, Tab::Floating), vec![(242, 20)]);
+    }
+
+    /// Tapping a floating-item row in `/scan` asks for that item only.
+    #[test]
+    fn tapping_a_floating_item_collects_only_that_item() {
+        let mut ic = ic();
+        ic.world.as_mut().unwrap().add_object(242, 32.0, 32.0, 5); // first object -> uid 10
+        ic.world.as_mut().unwrap().add_object(112, 64.0, 32.0, 9); // gems -> uid 11
+        ic.session.enter_world("T".into());
+        ic.session.pos = Some((0.0, 32.0));
+        ic.collect.range = 5;
+        let tp = TextPacket::parse("action|dialog_return\ndialog_name|zephyr_scan\nbuttonClicked|collect_242\n");
+        assert!(on_dialog(&mut ic, &DialogReturn::parse(&tp).unwrap()));
+        assert_eq!(ic.collect.only, Some(242));
+        let asked: Vec<u32> = ic
+            .take_effects()
+            .iter()
+            .filter_map(|e| match e {
+                Effect::ToServer(b) => match Message::decode(b) {
+                    Some(Message::Game(p)) if p.packet_type == GamePacketType::ItemActivateObjectRequest => {
+                        Some(p.value)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, vec![10]); // the World Locks only, not the gems
     }
 }

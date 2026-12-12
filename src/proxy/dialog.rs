@@ -7,7 +7,7 @@
 //! recognised and kept away from the server.
 
 
-pub const PREFIX: &str = "gtproxy_";
+pub const PREFIX: &str = "zephyr_";
 
 /// Item shown next to dialog titles (Wrench).
 pub const DEFAULT_ICON: u32 = 32;
@@ -18,7 +18,7 @@ pub struct Dialog {
 }
 
 impl Dialog {
-    /// `name` without the prefix, e.g. `"status"` -> `gtproxy_status`.
+    /// `name` without the prefix, e.g. `"status"` -> `zephyr_status`.
     pub fn new(name: &str) -> Self {
         Self {
             name: format!("{PREFIX}{name}"),
@@ -129,24 +129,24 @@ mod tests {
     #[test]
     fn builds_markup() {
         let text = Dialog::new("status")
-            .title("GTProxy", DEFAULT_ICON)
+            .title("ZephyrProxy", DEFAULT_ICON)
             .field("World", "START|evil\nline")
             .button("refresh", "Refresh")
             .build("Close", "");
         assert_eq!(
             text,
             "set_default_color|`o\n\
-             add_label_with_icon|big|`wGTProxy``|left|32|\n\
+             add_label_with_icon|big|`wZephyrProxy``|left|32|\n\
              add_textbox|`sWorld:`` `wSTART evil line``|left|\n\
              add_button|refresh|Refresh|noflags|0|0|\n\
              add_quick_exit|\n\
-             end_dialog|gtproxy_status|Close||\n"
+             end_dialog|zephyr_status|Close||\n"
         );
     }
 
     #[test]
     fn parses_return() {
-        let tp = TextPacket::parse("action|dialog_return\ndialog_name|gtproxy_status\nbuttonClicked|refresh\n");
+        let tp = TextPacket::parse("action|dialog_return\ndialog_name|zephyr_status\nbuttonClicked|refresh\n");
         let r = DialogReturn::parse(&tp).unwrap();
         assert_eq!((r.name, r.button), ("status", Some("refresh")));
 

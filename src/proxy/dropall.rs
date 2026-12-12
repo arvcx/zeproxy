@@ -244,7 +244,7 @@ mod tests {
     }
 
     fn press(ic: &mut Interceptor, button: &str) {
-        let tp = TextPacket::parse(&format!("action|dialog_return\ndialog_name|gtproxy_dropall\nbuttonClicked|{button}\n"));
+        let tp = TextPacket::parse(&format!("action|dialog_return\ndialog_name|zephyr_dropall\nbuttonClicked|{button}\n"));
         on_dialog(ic, &DialogReturn::parse(&tp).unwrap());
     }
 

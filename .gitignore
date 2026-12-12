@@ -11,10 +11,15 @@ settings.json
 vends.json
 report_id.txt
 gtproxy.log
+zephyr.log
 last_world.dat
 surgery_log*.txt
 wizard_log.txt
 record_log.txt
+crime_log.txt
+
+# Local agent instructions, not part of the published source
+/AGENTS.md
 
 # Private: the gtproxy.xyz website and panel, and its upload zip
 /server/
@@ -28,3 +33,4 @@ record_log.txt
 /dist/
 surgery_stats.json
 /renders/
+/captures/

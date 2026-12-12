@@ -210,33 +210,17 @@ pub fn hide_level_text(ic: &Interceptor, vl: &VariantList, text_index: usize) ->
     strip_colors(text).contains("You need to be Level ").then_some(Verdict::Drop)
 }
 
-// ── /terminal ────────────────────────────────────────────────────────────────
-
-/// `/terminal [on|off]`: whether the next start opens the terminal or the
-/// window (`system.terminal` in config.toml). The running proxy stays as it is.
-pub fn terminal(ic: &mut Interceptor, args: &[&str]) {
-    let mut cfg = match crate::config::Config::load_or_create() {
-        Ok(c) => c,
-        Err(e) => return warn(ic, format!("Cannot read config.toml: {e}")),
+/// Tags every server console line: "Logging on.." -> "`9[Zephyr]`` Logging on..".
+/// Already-tagged lines and empty lines are left alone.
+pub fn prefix_console(vl: &mut VariantList, text_index: usize) -> bool {
+    let Some(text) = vl.get(text_index).and_then(Variant::as_str) else {
+        return false;
     };
-    let on = match args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
-        None => !cfg.system.terminal,
-        Some("on") => true,
-        Some("off") => false,
-        Some(_) => return warn(ic, format!("Usage: {0}terminal, {0}terminal on, {0}terminal off", ic.cfg.command.prefix)),
-    };
-    cfg.system.terminal = on;
-    if !cfg!(test) {
-        if let Err(e) = cfg.save() {
-            return warn(ic, format!("Cannot save config.toml: {e}"));
-        }
+    if text.trim().is_empty() || strip_colors(text).trim_start().starts_with("[Zephyr]") {
+        return false;
     }
-    let text = if on {
-        "Terminal mode `2on``: the next start opens the terminal instead of the window"
-    } else {
-        "Terminal mode `4off``: the next start opens the window"
-    };
-    ic.emit(Effect::console(format!("`9[proxy]`` {text}")));
+    vl.0[text_index] = Variant::String(format!("`9[Zephyr]`` {text}"));
+    true
 }
 
 // ── /rndm, /re ───────────────────────────────────────────────────────────────
@@ -311,5 +295,20 @@ mod tests {
         assert!(hide_level_text(&ic, &vl, 2).is_none());
         ic.features.hide_level = true;
         assert_eq!(hide_level_text(&ic, &vl, 2), Some(Verdict::Drop));
+    }
+
+    #[test]
+    fn console_lines_get_the_proxy_tag_once() {
+        let mut vl = VariantList::new(vec![
+            Variant::String("OnConsoleMessage".into()),
+            Variant::String("Logging on..".into()),
+        ]);
+        assert!(prefix_console(&mut vl, 1));
+        assert_eq!(vl.get(1).and_then(Variant::as_str), Some("`9[Zephyr]`` Logging on.."));
+        assert!(!prefix_console(&mut vl, 1), "already tagged");
+        assert_eq!(vl.get(1).and_then(Variant::as_str), Some("`9[Zephyr]`` Logging on.."));
+
+        let mut empty = VariantList::new(vec![Variant::String("OnConsoleMessage".into()), Variant::String(" ".into())]);
+        assert!(!prefix_console(&mut empty, 1));
     }
 }

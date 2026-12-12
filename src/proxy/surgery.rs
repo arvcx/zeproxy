@@ -60,7 +60,7 @@ const NEW_SURGERY_AFTER: Duration = Duration::from_secs(90);
 const FIX_IT: &str = "fix it";
 pub const DEFAULT_DELAY_MS: u64 = 1200;
 /// The player's own call: very short waits look even less human.
-pub const MIN_DELAY_MS: u64 = 10;
+pub const MIN_DELAY_MS: u64 = 1;
 pub const MAX_DELAY_MS: u64 = 10_000;
 /// No new surgery window this long after an automatic choice: hand it over.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(6);
@@ -1545,10 +1545,12 @@ mod tests {
     #[test]
     fn short_delays_are_allowed() {
         let mut ic = surge_world();
-        set_delay(&mut ic, "10");
-        assert_eq!(ic.features.surgery_delay_ms, 10);
+        set_delay(&mut ic, "1");
+        assert_eq!(ic.features.surgery_delay_ms, 1);
         set_delay(&mut ic, "5");
-        assert_eq!(ic.features.surgery_delay_ms, 10);
+        assert_eq!(ic.features.surgery_delay_ms, 5);
+        set_delay(&mut ic, "0");
+        assert_eq!(ic.features.surgery_delay_ms, 5, "below the minimum is rejected");
     }
 
     #[test]

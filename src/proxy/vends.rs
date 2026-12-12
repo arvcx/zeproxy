@@ -97,12 +97,12 @@ impl VendDb {
     }
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// How long ago, or the date (`dd.mm`) when older than a week.
-fn age_short(secs: u64, now: u64) -> String {
+pub(super) fn age_short(secs: u64, now: u64) -> String {
     let ago = now.saturating_sub(secs);
     match ago {
         0..3600 => format!("{}m", ago / 60),

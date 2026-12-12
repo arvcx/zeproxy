@@ -83,4 +83,8 @@ cargo test
 
 Tool ini dapat melanggar ketentuan penggunaan Growtopia. Risiko ditanggung sendiri, termasuk risiko akun dibanned.
 
+## Credits
+
+Proyek ini dibuat oleh [Serhatz](https://github.com/Serhatz/gtproxy). Repo ini hanya hasil editan dan pengembangan lanjutan dari karya beliau.
+
 Lisensi: MIT — lihat `LICENSE`.

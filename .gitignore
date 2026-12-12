@@ -31,6 +31,7 @@ crime_log.txt
 
 # Android build output and local SDK path
 /android/.gradle/
+/android/.kotlin/
 /android/app/build/
 /android/build/
 /android/local.properties
